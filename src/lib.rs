@@ -249,7 +249,10 @@ pub fn write_trusting(list: &DisplayList, blobs: &Blobs, verified: &dyn Fn(&str)
     // ISO 32000-2 §7.5.5 requires an `/ID` of every PDF 2.0 file, and the oracle writes none: both entries are the first 16 bytes of a SHA-256 over the file as written up to the cross-reference table, so the identifier is a function of the list.
     let id = Sha256::digest(pdf.as_bytes())[..16].to_vec();
     pdf.set_file_id((id.clone(), id));
-    Ok(Written { bytes: pdf.finish(), records: Records { mcids: counts.mcids, pens: counts.pens, kern_adjustments: counts.kern_adjustments, actual_text_spans: counts.actual_text_spans, faces, images: counts.images, xobjects: images.xobjects.len(), paint, vector_resources, colour: colour.map(|(_, _, record)| record) } })
+    // pdf-writer ends the file on a bare `%%EOF`, which §7.5.5 allows; a signer that appends its revision straight after the last byte glues its first object to the marker, and PDF/A-4 refuses that (veraPDF's 6.1.8-1). Caster's TypeScript writer ends on the same line feed (its `FINAL_EOL`; measured 2026-11-20 with poppler's `pdfsig`).
+    let mut bytes = pdf.finish();
+    bytes.push(b'\n');
+    Ok(Written { bytes, records: Records { mcids: counts.mcids, pens: counts.pens, kern_adjustments: counts.kern_adjustments, actual_text_spans: counts.actual_text_spans, faces, images: counts.images, xobjects: images.xobjects.len(), paint, vector_resources, colour: colour.map(|(_, _, record)| record) } })
 }
 
 /// A box of the list as pdf-writer's rectangle, whose reals are `f32`.

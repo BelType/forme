@@ -149,6 +149,7 @@ fn the_same_list_writes_the_same_bytes_twice_and_whatever_its_keys_order() {
         let (list, blobs) = list_of(&name);
         let once = write(&list, &blobs).unwrap_or_else(|r| panic!("{name}: {r}")).bytes;
         assert_eq!(write(&list, &blobs).unwrap().bytes, once, "{name}: twice");
+        assert!(once.ends_with(b"\n%%EOF\n"), "{name}: the file ends on a line feed after the marker, so a signer's appended revision starts on its own line");
         let value: Value = serde_json::from_str(&text_of(&name)).unwrap();
         for descending in [false, true] {
             let other = list::parse(&reordered(&value, descending)).unwrap();
