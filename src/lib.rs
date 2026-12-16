@@ -2,6 +2,7 @@
 //!
 //! The whole API is [`write`]: a list and its blobs in, the file out, or a [`Refusal`] in a sentence; [`write_trusting`] is the same write for a caller that keeps blobs it has already hashed. The list's schema is [`list`], its refusals before a byte are [`validate`], the content-stream writer is [`content`], the fonts are [`fonts`], the image XObjects are [`images`], the facsimiles' Form XObjects are [`facsimile`], the colour story is [`colour`], the vector items are [`vectors`], the page's marked content, text, images, rectangles and print marks are [`text`], and the structure tree and what points into it are [`tree`]. The writer writes the document's scaffolding (the header, the catalog with `/Version /2.0`, `/Lang`, `/DisplayDocTitle`, `/StructTreeRoot`, `/MarkInfo`, `/Outlines` and `/PageLabels`, every page with its boxes, `/Tabs /S`, `/StructParents` and its link annotations, every font instance as `F0`, `F1`, … in its resources and its content stream, the Info dictionary, the XMP packet and the trailer `/ID`), every font instance's objects, every image XObject the list's images and raster fallbacks make and every facsimile's Form XObject (each page naming those it paints), each page's marked content, text, images, rectangles, print marks and vector items (paths, shadings, patterns, graphics states, groups, forms and raster fallbacks), the colour story (the output intent, `/DefaultRGB`, the separations and the overprint states), and the tree; it returns the `mcids`, `pens`, `kernAdjustments`, `actualTextSpans`, `faces`, `images`, `xobjects`, `paint`, `vectorResources` and `colour` records beside the bytes. It writes every item kind of the list but the dormant colour cluster, which it refuses by name.
 
+pub mod appended;
 pub mod colour;
 pub mod content;
 pub mod facsimile;
@@ -133,8 +134,10 @@ pub fn write_trusting(list: &DisplayList, blobs: &Blobs, verified: &dyn Fn(&str)
     let srgb = vectors.srgb;
     let (paint, vector_resources) = (format!("[{}]", vectors.paint.join(",")), vectors.counts());
 
-    let page_refs: Vec<Ref> = page_ids.iter().map(|&(page, _)| page).collect();
-    let tree = tree::write(&mut pdf, &mut next, list, &page_refs, &counts.mcids)?;
+    // The appended documents grafted after the body (`appended`): nothing is allocated for a list that appends none.
+    let (grafts, form) = appended::write(&mut pdf, &mut next, list, blobs, pages_id)?;
+    let page_refs: Vec<Ref> = page_ids.iter().map(|&(page, _)| page).chain(grafts.iter().flat_map(|g| g.pages.iter().copied())).collect();
+    let tree = tree::write(&mut pdf, &mut next, list, &page_refs, &counts.mcids, &grafts)?;
     // The colour objects go on last, as the oracle's `finish`: a name is allocated on first use, so the set is known only once every page is written.
     let colour = colour.map(|k| k.finish(&mut pdf, &mut next, srgb));
 
@@ -157,9 +160,36 @@ pub fn write_trusting(list: &DisplayList, blobs: &Blobs, verified: &dyn Fn(&str)
     if let Some((_, intents, _)) = &colour {
         catalog.insert(Name(b"OutputIntents")).array().items(intents.iter().copied());
     }
+    if form.any {
+        let mut acro = catalog.insert(Name(b"AcroForm")).dict();
+        acro.insert(Name(b"Fields")).array().items(form.fields.iter().copied());
+        if !form.co.is_empty() {
+            acro.insert(Name(b"CO")).array().items(form.co.iter().copied());
+        }
+        if form.sig_flags != 0 {
+            acro.pair(Name(b"SigFlags"), form.sig_flags);
+        }
+        if !form.dr.is_empty() {
+            let mut dr = acro.insert(Name(b"DR")).dict();
+            for (category, entries) in &form.dr {
+                let mut sub = dr.insert(Name(category)).dict();
+                for (name, id) in entries {
+                    sub.pair(Name(name), *id);
+                }
+            }
+        }
+    }
+    if !form.dests.is_empty() {
+        let mut names = catalog.insert(Name(b"Names")).dict();
+        let mut dests = names.insert(Name(b"Dests")).dict();
+        let mut array = dests.insert(Name(b"Names")).array();
+        for (name, id) in &form.dests {
+            array.item(Str(name)).item(*id);
+        }
+    }
     catalog.finish();
 
-    pdf.pages(pages_id).kids(page_ids.iter().map(|&(page, _)| page)).count(page_ids.len() as i32);
+    pdf.pages(pages_id).kids(page_refs.iter().copied()).count(page_refs.len() as i32);
     for (index, ((page, &(page_id, content_id)), content)) in list.pages.iter().zip(&page_ids).zip(&contents).enumerate() {
         let mut writer = pdf.page(page_id);
         writer.parent(pages_id).media_box(rect(&page.boxes.media));

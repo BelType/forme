@@ -1,4 +1,4 @@
-//! An appended document (*an appended document is grafted by the writer from the list*, `codeberg.org/BelType/decisions`, 2026-12-16): the list's two members read, and refused in `validateList`'s sentences. Each list is Caster's committed `paper` with sources added by hand, as Caster's `test/appended.test.ts` makes them; the graft itself is a later step.
+//! An appended document (*an appended document is grafted by the writer from the list*, `codeberg.org/BelType/decisions`, 2026-12-16): the list's two members read, and refused in `validateList`'s sentences. Each list is Caster's committed `paper` with sources added by hand, as Caster's `test/appended.test.ts` makes them; the graft is written from `paper` with Caster's `fixtures/appended/form.pdf` appended.
 
 use std::path::PathBuf;
 
@@ -72,4 +72,96 @@ fn the_validator_refuses_a_list_whose_appended_documents_it_could_not_graft_in_t
     refused(1, &|v| v["outline"].as_array_mut().unwrap().push(json!({ "element": 0, "title": "Beyond", "level": 1, "page": 4, "topPt": 0 })), "caster: the bookmark \"Beyond\" is on page 4, and the file has 4 pages, counted from 0");
     refused(1, &|v| v["pageLabels"].as_array_mut().unwrap().push(json!({ "page": 4, "label": { "style": "D", "prefix": "", "start": 1 } })), "caster: a page-label run opens on page 4, and the file has 4 pages, counted from 0");
     refused(1, &|v| v["info"]["archival"] = json!("pdfa4"), "caster: the display list appends https://example.test/form-0.pdf, another PDF, which Caster copies as it is and does not read, so it cannot stand behind it under PDF/A-4; print without `a-4` in `standard`");
+}
+
+/// `paper` with Caster's `form.pdf` appended, its fragment's bookmark after the headings, as Caster's builder makes them.
+fn with_form() -> (list::DisplayList, Blobs) {
+    use sha2::{Digest, Sha256};
+    let (mut v, mut blobs) = appended(1);
+    let form = std::fs::read(lists().join("../appended/form.pdf")).unwrap();
+    let hash: String = Sha256::digest(&form).iter().map(|b| format!("{b:02x}")).collect();
+    blobs.remove(&"0".repeat(64));
+    blobs.insert(hash.clone(), form);
+    v["resources"]["appended"][0]["blob"] = json!(hash);
+    let element = v["structure"]["elements"].as_array().unwrap().len() - 1;
+    let page = v["pages"].as_array().unwrap().len();
+    v["outline"].as_array_mut().unwrap().push(json!({ "element": element, "title": "Modulo di prova", "level": 1, "page": page, "topPt": 595 }));
+    (list::parse(&v.to_string()).unwrap(), blobs)
+}
+
+#[test]
+fn the_form_is_grafted_after_the_body_with_its_pages_tree_and_live_fields() {
+    use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
+    let (list, blobs) = with_form();
+    let written = forme::write(&list, &blobs).unwrap();
+    assert_eq!(forme::write(&list, &blobs).unwrap().bytes, written.bytes, "the same list, the same bytes");
+    let out = std::env::temp_dir().join("forme-appended.pdf");
+    std::fs::write(&out, &written.bytes).unwrap();
+    let pdf = hayro_syntax::Pdf::new(written.bytes.clone()).unwrap();
+    let body = list.pages.len();
+    assert_eq!(pdf.pages().len(), body + 1);
+    let catalog: Dict = pdf.xref().get(pdf.xref().root_id()).unwrap();
+    let name = |d: &Dict, k: &[u8]| d.get::<Name>(k).map(|n| n.to_vec());
+    // A text string, PDFDocEncoding's ASCII or UTF-16BE behind its mark, as pdf-lib writes either.
+    let text = |d: &Dict, k: &[u8]| d.get::<PdfString>(k).map(|s| match s.as_bytes() {
+        [0xFE, 0xFF, rest @ ..] => String::from_utf16(&rest.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>()).unwrap(),
+        ascii => String::from_utf8(ascii.to_vec()).unwrap(),
+    });
+
+    // The fragment, last under Document, holds the form's tree.
+    let root = catalog.get::<Dict>(b"StructTreeRoot").unwrap();
+    let document = root.get::<Array>(b"K").unwrap().iter::<Dict>().next().unwrap();
+    let fragment = document.get::<Array>(b"K").unwrap().iter::<Dict>().last().unwrap();
+    assert_eq!(name(&fragment, b"S").as_deref(), Some(&b"DocumentFragment"[..]));
+    assert_eq!(text(&fragment, b"Lang").as_deref(), Some("it"));
+    let kids: Vec<Dict> = fragment.get::<Array>(b"K").unwrap().iter::<Dict>().collect();
+    let types: Vec<Vec<u8>> = kids.iter().map(|k| name(k, b"S").unwrap()).collect();
+    assert_eq!(types, [&b"H1"[..], b"P", b"Form", b"Form", b"Form", b"Form"].map(<[u8]>::to_vec));
+    for kid in &kids {
+        assert_eq!(kid.get_ref(b"P").map(|r| r.obj_number), fragment.obj_id().map(|o| o.obj_number), "a kid's /P is the fragment");
+    }
+
+    // Every key resolves through the flat ParentTree: the page's to its marked content, each widget's to the Form element that holds its OBJR.
+    let nums: Vec<Object> = root.get::<Dict>(b"ParentTree").unwrap().get::<Array>(b"Nums").unwrap().iter::<Object>().collect();
+    let entry = |key: i32| nums.chunks(2).find(|p| matches!(&p[0], Object::Number(n) if n.as_f64() as i32 == key)).map(|p| p[1].clone());
+    let page = pdf.pages().get(body).unwrap().raw().clone();
+    let key = page.get::<i32>(b"StructParents").unwrap();
+    let marked = entry(key).and_then(Object::into_array).unwrap();
+    assert_eq!(marked.iter::<Dict>().map(|d| name(&d, b"S").unwrap()).collect::<Vec<_>>(), [b"H1".to_vec(), b"P".to_vec()]);
+    let widgets: Vec<Dict> = page.get::<Array>(b"Annots").unwrap().iter::<Dict>().collect();
+    assert_eq!(widgets.len(), 4);
+    for widget in &widgets {
+        let owner = entry(widget.get::<i32>(b"StructParent").unwrap()).and_then(Object::into_dict).unwrap();
+        assert_eq!(name(&owner, b"S").as_deref(), Some(&b"Form"[..]));
+        let objr = owner.get::<Dict>(b"K").unwrap();
+        assert_eq!(objr.get_ref(b"Obj").map(|r| r.obj_number), widget.obj_id().map(|o| o.obj_number));
+        assert_eq!(widget.get_ref(b"P").map(|r| r.obj_number), page.obj_id().map(|o| o.obj_number), "a widget's /P is the grafted page");
+    }
+    assert_eq!(root.get::<i32>(b"ParentTreeNextKey"), Some(key + 5));
+
+    // The fields, with their values; /TU copied into the widget's /Contents.
+    let acro = catalog.get::<Dict>(b"AcroForm").unwrap();
+    let fields: Vec<Dict> = acro.get::<Array>(b"Fields").unwrap().iter::<Dict>().collect();
+    let named = |t: &str| fields.iter().find(|f| text(f, b"T").as_deref() == Some(t)).cloned();
+    let contribuente = named("contribuente").unwrap();
+    let nome = contribuente.get::<Array>(b"Kids").unwrap().iter::<Dict>().find(|f| text(f, b"T").as_deref() == Some("nome")).unwrap();
+    assert_eq!(text(&nome, b"V").as_deref(), Some("Mario Rossi"));
+    let widget = nome.get::<Array>(b"Kids").unwrap().iter::<Dict>().next().unwrap();
+    assert_eq!(text(&widget, b"Contents").as_deref(), Some("Nome e cognome"));
+    assert_eq!(name(&named("consenso").unwrap(), b"V").as_deref(), Some(&b"Yes"[..]));
+    assert!(named("firma").is_some());
+    assert!(acro.get::<Dict>(b"DR").and_then(|d| d.get::<Dict>(b"Font")).is_some_and(|f| f.contains_key(b"LiberationSans")));
+
+    // The bookmark, after the headings, opens the form at its top.
+    let last = catalog.get::<Dict>(b"Outlines").unwrap().get::<Dict>(b"Last").unwrap();
+    assert_eq!(text(&last, b"Title").as_deref(), Some("Modulo di prova"));
+
+    // qpdf and veraPDF, where they are on the path.
+    if let Ok(o) = std::process::Command::new("qpdf").arg("--check").arg(&out).output() {
+        assert!(o.status.success(), "qpdf: {}", String::from_utf8_lossy(&o.stdout));
+    }
+    if let Ok(o) = std::process::Command::new("verapdf").args(["--flavour", "ua2", "--format", "text"]).arg(&out).output() {
+        let report = String::from_utf8_lossy(&o.stdout);
+        assert!(report.starts_with("PASS"), "veraPDF ua2: {report}");
+    }
 }
