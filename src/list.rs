@@ -367,6 +367,22 @@ pub struct Resources {
     pub rasters: Table<RasterSource>,
     /// Keyed by the cluster's index in the measurement.
     pub emoji: Table<EmojiSource>,
+    /// The documents grafted after the last page, in document order (*an appended document is grafted by the writer from the list*, `codeberg.org/BelType/decisions`, 2026-12-16). Absent where there is none. Version 8, amended 2026-12-16, optional.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub appended: Option<Vec<AppendedSource>>,
+}
+
+/// One document grafted after the last page: its pages, structure tree and fields travel into the file whole.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase", deny_unknown_fields))]
+pub struct AppendedSource {
+    /// Key into the blobs: the PDF as fetched.
+    pub blob: String,
+    /// The URL the document named it by, absolute, for a refusal's sentence.
+    pub url: String,
+    /// Its page count. Its pages follow the list's own and every earlier source's.
+    pub pages: Num,
 }
 
 /// Content written once into a form XObject.
@@ -1395,6 +1411,9 @@ pub struct StructElement {
     pub refs: Option<Vec<Num>>,
     /// `/K` in reading order. The order is data: the writer writes `/K` in it.
     pub children: Vec<StructChild>,
+    /// The entry of `resources.appended` this element stands for, by index: a `DocumentFragment` (a `Part` in a 1.7 list), a child of the root after every element that stands for none, with no children in the list; the writer grafts the source's tree as its kids. Version 8, amended 2026-12-16, optional.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub appended: Option<Num>,
 }
 
 /// One attribute object of `/A`, its keys as the list wrote them, in the order it wrote them: the validator refuses a key the schema does not name, with the sentence that names the first such key, and the writer writes `/O` first and then the schema's key order. Every string value is a PDF name except each entry of `Headers`, a byte string. `BBox` is a PDF rectangle in page points, to thousandths. A `Table` object is a cell's: `Scope` on a `TH`, `Headers` where its header set is not empty, `RowSpan` and `ColSpan` only above 1.
@@ -1625,7 +1644,8 @@ read_struct!(Profiles { cmyk: "cmyk", srgb: "srgb" });
 read_enum!(BlackTextPolicy { None: "none", HundredK: "100k" });
 read_struct!(FontProfile { subset: "subset", width_decimals: "widthDecimals", cff_container: "cffContainer", dw_from_mode: "dwFromMode" });
 read_enum!(CffContainer { Bare: "bare", Opentype: "opentype" });
-read_struct!(Resources { fonts: "fonts", images: "images", forms: "forms", rasters: "rasters", emoji: "emoji" });
+read_struct!(Resources { fonts: "fonts", images: "images", forms: "forms", rasters: "rasters", emoji: "emoji", appended: "appended" });
+read_struct!(AppendedSource { blob: "blob", url: "url", pages: "pages" });
 read_struct!(FormDefinition { bbox: "bbox", items: "items" });
 read_struct!(FontInstance { key: "key", blob: "blob", url: "url", face_id: "faceId", family: "family", source_format: "sourceFormat", coords: "coords", upem: "upem", widths: "widths" });
 read_enum!(SourceFormat { Ttf: "ttf", Otf: "otf", Woff: "woff", Woff2: "woff2" });
@@ -1684,7 +1704,7 @@ read_enum!(LinkKind { Internal: "internal", External: "external", Mailto: "mailt
 read_struct!(Dest { page: "page", x: "x", y: "y", element: "element", struct_path: "struct" });
 read_struct!(Structure { elements: "elements", role_map: "roleMap" });
 read_struct!(RoleMapEntry { custom: "type", mapped: "mapped" });
-read_struct!(StructElement { element_type: "type", namespace: "namespace", path: "path", lang: "lang", alt: "alt", expansion: "expansion", id: "id", attributes: "attributes", refs: "refs", children: "children" });
+read_struct!(StructElement { element_type: "type", namespace: "namespace", path: "path", lang: "lang", alt: "alt", expansion: "expansion", id: "id", attributes: "attributes", refs: "refs", children: "children", appended: "appended" });
 read_struct!(ContentChild { page: "page", item: "item" });
 read_struct!(LinkChild { link: "link" });
 read_struct!(TagStartItem { kind: "kind", start: "start" });

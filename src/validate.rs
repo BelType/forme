@@ -30,7 +30,8 @@ pub fn validate(list: &DisplayList, blobs: &Blobs) -> Result<(), Refusal> {
     check_archival(list, blobs)?;
     check_items(list)?;
     check_links(list)?;
-    check_tree(list)
+    check_tree(list)?;
+    check_appended(list)
 }
 
 /// The claims fit the file's version, and a PDF 1.7 list holds nothing a 1.7 file cannot say (*the PDF 1.7 family joins the list* and *a PDF 1.7 file reads the tag table backwards*, Caster's DESIGN.md S111): `pdfua2` and `pdfa4` are PDF 2.0 claims, `pdfua1` and the PDF/A-2 levels PDF 1.7 ones; a 1.7 list names no namespace and no `refs`, and only a 1.7 list carries a role map.
@@ -115,6 +116,9 @@ fn check_blobs(list: &DisplayList, blobs: &Blobs) -> Result<(), Refusal> {
     for (key, cluster) in &r.emoji {
         named(cluster.blob.as_deref(), &|| format!("colour cluster {key}"))?;
     }
+    for (n, source) in r.appended.iter().flatten().enumerate() {
+        named(Some(&source.blob), &|| format!("appended document {n} ({})", source.url))?;
+    }
     if let Some(colour) = &list.writing.colour {
         named(Some(&colour.profiles.cmyk), &|| "the colour story's CMYK profile".into())?;
         named(Some(&colour.profiles.srgb), &|| "the colour story's sRGB profile".into())?;
@@ -158,6 +162,10 @@ fn check_archival(list: &DisplayList, blobs: &Blobs) -> Result<(), Refusal> {
     };
     // A PDF/A-2 claim is held to the same rules, in PDF/A-2's words (S111).
     let (claim, iso, member) = if archival == Archival::Pdfa4 { ("PDF/A-4", "ISO 19005-4", "`a-4`") } else { ("PDF/A-2", "ISO 19005-2", "the PDF/A-2 member") };
+    // *An appended document is refused under an archival claim*: a form Caster copies as it is and does not read, its scripts among it.
+    if let Some(appended) = list.resources.appended.as_ref().and_then(|a| a.first()) {
+        return Err(Refusal::new(format!("caster: the display list appends {}, another PDF, which Caster copies as it is and does not read, so it cannot stand behind it under {claim}; print without {member} in `standard`", appended.url)));
+    }
     let Some(story) = &list.writing.colour else {
         return Err(Refusal::new(format!("caster: the display list claims {claim} and carries no colour story, so no output intent would say what its colours mean ({iso}, 6.2.4.3)")));
     };
@@ -341,6 +349,68 @@ fn check_links(list: &DisplayList) -> Result<(), Refusal> {
 fn element_at<'a>(elements: &'a [StructElement], index: Num, what: &str) -> Result<&'a StructElement, Refusal> {
     let element = index.index().and_then(|i| elements.get(i));
     element.ok_or_else(|| Refusal::new(format!("caster: {what} names structure element {}, and the list's tree has {}", js_string(index.0), elements.len())))
+}
+
+/// The documents grafted after the last page (*an appended document is grafted by the writer from the list*, 2026-12-16): each entry named by exactly one element and each such element naming an entry; that element a `DocumentFragment`, a `Part` in a 1.7 list, with no children, a child of the root after every element that stands for no entry, in the entries' order; `info.pageCount` the list's pages and every entry's together; an outline entry and a page-label run on a page below it. In `validateList`'s sentences.
+fn check_appended(list: &DisplayList) -> Result<(), Refusal> {
+    let sources: &[crate::list::AppendedSource] = list.resources.appended.as_deref().unwrap_or(&[]);
+    let elements = &list.structure.elements;
+    let older = list.info.pdf.is_some();
+    let fragment = if older { "Part" } else { "DocumentFragment" };
+    let mut named: Vec<Option<usize>> = vec![None; sources.len()];
+    for (index, element) in elements.iter().enumerate() {
+        let Some(n) = element.appended else { continue };
+        let at = format!("structure element {index} ({})", element.path);
+        let Some(i) = n.index().filter(|&i| i < sources.len()) else {
+            return Err(Refusal::new(format!("caster: {at} stands for appended document {}, and the display list appends {}", js_string(n.0), sources.len())));
+        };
+        if let Some(other) = named[i] {
+            return Err(Refusal::new(format!("caster: {at} stands for appended document {i}, which structure element {other} stands for too; one element stands for each")));
+        }
+        named[i] = Some(index);
+        if element.element_type != fragment {
+            return Err(Refusal::new(format!("caster: {at} stands for an appended document and is a {}; in a PDF {} file it is a {fragment}", element.element_type, if older { "1.7" } else { "2.0" })));
+        }
+        if !element.children.is_empty() {
+            return Err(Refusal::new(format!("caster: {at} stands for an appended document and has children of its own; its kids are the source's, which the writer grafts")));
+        }
+    }
+    let mut owners = Vec::with_capacity(sources.len());
+    for (n, source) in sources.iter().enumerate() {
+        let Some(owner) = named[n] else {
+            return Err(Refusal::new(format!("caster: appended document {n} ({}) is no structure element's; a grafted tree hangs from the element that stands for it", source.url)));
+        };
+        if source.pages.index().is_none_or(|p| p < 1) {
+            return Err(Refusal::new(format!("caster: appended document {n} ({}) has {} pages; a PDF has one or more", source.url, js_string(source.pages.0))));
+        }
+        owners.push(owner);
+    }
+    if !sources.is_empty() {
+        let kids = &elements[0].children;
+        let tail = &kids[kids.len().saturating_sub(sources.len())..];
+        let ordered = tail.len() == sources.len() && tail.iter().zip(&owners).all(|(child, &owner)| matches!(child, StructChild::Element(n) if n.index() == Some(owner)));
+        if !ordered {
+            let list_of = owners.iter().map(|o| o.to_string()).collect::<Vec<_>>().join(", ");
+            return Err(Refusal::new(format!("caster: the root's last {} children are not the elements of the appended documents in their order ({list_of}); the grafted documents follow the body, in the order they are appended", sources.len())));
+        }
+    }
+    let grafted: f64 = sources.iter().map(|s| s.pages.0).sum();
+    let page_count = list.pages.len() as f64 + grafted;
+    if list.info.page_count.0 != page_count {
+        let appends = if sources.is_empty() { String::new() } else { format!(" and appends {}", js_string(grafted)) };
+        return Err(Refusal::new(format!("caster: info.pageCount is {}, and the display list has {} pages of its own{appends}", js_string(list.info.page_count.0), list.pages.len())));
+    }
+    for heading in &list.outline {
+        if heading.page.index().is_none_or(|p| p as f64 >= page_count) {
+            return Err(Refusal::new(format!("caster: the bookmark {} is on page {}, and the file has {} pages, counted from 0", json_string(&heading.title.0), js_string(heading.page.0), js_string(page_count))));
+        }
+    }
+    for run in &list.page_labels {
+        if run.page.index().is_none_or(|p| p as f64 >= page_count) {
+            return Err(Refusal::new(format!("caster: a page-label run opens on page {}, and the file has {} pages, counted from 0", js_string(run.page.0), js_string(page_count))));
+        }
+    }
+    Ok(())
 }
 
 /// Hold the tree to the shape the writer writes from: rooted at element 0, every index anywhere in range, every child listed once, every content child a content start that names the element back, every content start claimed, every link child a link owned by it, no attribute key the schema does not name.
