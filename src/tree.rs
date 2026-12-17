@@ -232,11 +232,14 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
         let grafted_roles: Vec<&(Vec<u8>, Vec<u8>)> = grafts.iter().flat_map(|g| &g.role_map).collect();
         if list.structure.role_map.is_some() || !grafted_roles.is_empty() {
             let mut map = dict.insert(Name(b"RoleMap")).dict();
-            for entry in list.structure.role_map.iter().flatten() {
-                map.pair(Name(entry.custom.as_bytes()), Name(entry.mapped.as_bytes()));
-            }
-            for (custom, mapped) in grafted_roles {
-                map.pair(Name(custom), Name(mapped));
+            // A name mapped twice to the same role is written once; Caster refuses one mapped to two (ruled 2026-12-17).
+            let mut written: Vec<&[u8]> = Vec::new();
+            let own = list.structure.role_map.iter().flatten().map(|e| (e.custom.as_bytes(), e.mapped.as_bytes()));
+            for (custom, mapped) in own.chain(grafted_roles.iter().map(|(c, m)| (&c[..], &m[..]))) {
+                if !written.contains(&custom) {
+                    written.push(custom);
+                    map.pair(Name(custom), Name(mapped));
+                }
             }
         }
         let class_map: Vec<&(Vec<u8>, Ref)> = grafts.iter().flat_map(|g| &g.class_map).collect();

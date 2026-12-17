@@ -165,6 +165,24 @@ pub(crate) fn write_dict_except(
             field = at.get::<dict::Dict<'_>>(b"Parent".as_slice());
         }
     }
+    // An unsigned signature widget with no appearance gets an empty one the size of its /Rect (ruled 2026-12-17): the normal state of a form filled to be signed, and PDF 2.0 asks every widget for an /AP. /FT and /V are looked up its /Parent chain.
+    if widget && !hayro_dict.contains_key(b"AP".as_slice()) {
+        let (mut sig, mut signed, mut field) = (false, false, Some(hayro_dict.clone()));
+        for _ in 0..32 {
+            let Some(at) = field else { break };
+            sig |= at.get::<object::Name<'_>>(b"FT".as_slice()).is_some_and(|n| n.deref() == b"Sig");
+            signed |= at.contains_key(b"V".as_slice());
+            field = at.get::<dict::Dict<'_>>(b"Parent".as_slice());
+        }
+        let rect: Vec<f32> = hayro_dict.get::<object::Array<'_>>(b"Rect".as_slice()).map(|a| a.iter::<f32>().collect()).unwrap_or_default();
+        if sig && !signed && rect.len() == 4 {
+            let id = ctx.new_ref();
+            let mut chunk = Chunk::with_settings(ctx.chunk_settings);
+            chunk.form_xobject(id, &[]).bbox(pdf_writer::Rect::new(0.0, 0.0, (rect[2] - rect[0]).abs(), (rect[3] - rect[1]).abs()));
+            ctx.chunks.push(chunk);
+            pdf_dict.insert(pdf_writer::Name(b"AP")).dict().pair(pdf_writer::Name(b"N"), id);
+        }
+    }
     // A top-level field: a widget or a field (`/FT`, or `/T` over `/Kids`) with no `/Parent`; its own `/DA` and `/Q` are the inherited ones' last stop.
     let field = widget || hayro_dict.contains_key(b"FT".as_slice()) || (hayro_dict.contains_key(b"T".as_slice()) && hayro_dict.contains_key(b"Kids".as_slice()));
     let top_field = field && !hayro_dict.contains_key(b"Parent".as_slice());
