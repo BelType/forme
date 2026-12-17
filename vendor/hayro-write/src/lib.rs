@@ -1,4 +1,4 @@
-// forme's copy of hayro-write 0.7.0: `write_xobject` writes the page's content, matrix and group as pdf-lib does (NOTICE says what changed and why).
+// forme's copy of hayro-write 0.7.0: `write_xobject` writes the page's content, matrix and group as pdf-lib does, and `Graft` copies a document's pages, tree and fields whole (NOTICE says what changed and why).
 /*!
 A crate for converting PDF pages into either `XObjects` or a new page via [`pdf-writer`](https://docs.rs/pdf-writer/).
 
@@ -22,7 +22,7 @@ use hayro_syntax::object::Object;
 use hayro_syntax::object::dict::keys::{
     COLORSPACE, CONTENTS, EXT_G_STATE, FONT, GROUP, PATTERN, PROPERTIES, SHADING, XOBJECT,
 };
-use hayro_syntax::object::{MaybeRef, ObjRef};
+pub use hayro_syntax::object::{MaybeRef, ObjRef};
 use hayro_syntax::page::{Page, Resources, Rotation};
 use pdf_writer::{Chunk, Content, Filter, Finish, Name, Rect, Ref};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -45,7 +45,9 @@ where
     G: for<'b> FnMut(&mut pdf_writer::writers::Group<'b>),
 {
     let pages = pdf.pages();
-    let mut ctx = ExtractionContext::new(new_ref, pdf, chunk_settings);
+    let mut new_ref = new_ref;
+    let page_tree_parent_ref = new_ref();
+    let mut ctx = ExtractionContext::new(new_ref, page_tree_parent_ref, pdf, chunk_settings);
 
     for query in queries {
         let page = pages
@@ -145,16 +147,19 @@ struct ExtractionContext<'a> {
     cached_content_streams: HashMap<usize, Ref>,
     page_tree_parent_ref: Ref,
     chunk_settings: ChunkSettings,
+    // forme: set by a `Graft`, which keeps what an extraction drops.
+    graft: Option<GraftHooks>,
 }
 
 impl<'a> ExtractionContext<'a> {
     fn new(
-        mut new_ref: Box<dyn FnMut() -> Ref + 'a>,
+        new_ref: Box<dyn FnMut() -> Ref + 'a>,
+        page_tree_parent_ref: Ref,
         pdf: &'a Pdf,
         chunk_settings: ChunkSettings,
     ) -> Self {
-        let page_tree_parent_ref = new_ref();
         Self {
+            graft: None,
             chunks: vec![],
             visited_objects: HashSet::new(),
             to_visit_refs: Vec::new(),
@@ -182,6 +187,130 @@ impl<'a> ExtractionContext<'a> {
 
     pub(crate) fn new_ref(&mut self) -> Ref {
         (self.new_ref)()
+    }
+}
+
+/// forme: what a graft changes in the objects it copies, where an extraction drops or keeps them as they are.
+#[derive(Clone, Debug, Default)]
+pub struct GraftHooks {
+    /// Added to every `/StructParent` and `/StructParents`, which an extraction drops: the source's ParentTree keys moved past the host's.
+    pub struct_parent_offset: i32,
+    /// The source form's `/DA`, written on every top-level field and widget that has none, since the host's `/AcroForm` is not the source's.
+    pub da: Option<Vec<u8>>,
+    /// The source form's `/Q`, likewise.
+    pub q: Option<i32>,
+    /// The `/DR` font names renamed in this source's `/DA` strings, old to new, where another source's resources already hold the name.
+    pub renames: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl GraftHooks {
+    /// A `/DA` string with every renamed font operand renamed.
+    pub fn renamed(&self, da: &[u8]) -> Vec<u8> {
+        let mut out = da.to_vec();
+        for (old, new) in &self.renames {
+            let (old, new) = ([b"/", &old[..], b" "].concat(), [b"/", &new[..], b" "].concat());
+            out = replace(&out, &old, &new);
+        }
+        out
+    }
+}
+
+fn replace(hay: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hay.len());
+    let mut at = 0;
+    while at < hay.len() {
+        if hay[at..].starts_with(old) {
+            out.extend_from_slice(new);
+            at += old.len();
+        } else {
+            out.push(hay[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+/// forme: a whole document copied into another, page by page, with its structure tree and its fields: the pages written whole under the host's page tree, every stream copied raw under its own filters, and every reference the source makes mapped into the host's numbering.
+pub struct Graft<'a> {
+    ctx: ExtractionContext<'a>,
+}
+
+impl<'a> Graft<'a> {
+    /// A graft of `pdf`, allocating the host's references with `new_ref`.
+    pub fn new(pdf: &'a Pdf, new_ref: Box<dyn FnMut() -> Ref + 'a>, parent: Ref, hooks: GraftHooks) -> Self {
+        let mut ctx = ExtractionContext::new(new_ref, parent, pdf, ChunkSettings::default());
+        ctx.graft = Some(hooks);
+        Self { ctx }
+    }
+
+    /// A new reference in the host's numbering.
+    pub fn fresh(&mut self) -> Ref {
+        self.ctx.new_ref()
+    }
+
+    /// Map the source object `source` to the host's `target`, and never copy it: every reference to it becomes `target`.
+    pub fn preset(&mut self, source: ObjRef, target: Ref) {
+        self.ctx.ref_map.insert(source, target);
+        self.ctx.visited_objects.insert(source);
+    }
+
+    /// The host's reference for the source object `source`, which is copied with everything it reaches.
+    pub fn map(&mut self, source: ObjRef) -> Ref {
+        self.ctx.to_visit_refs.push(source);
+        self.ctx.map_ref(source)
+    }
+
+    /// Write a source value into `obj`, its references mapped.
+    pub fn write(&mut self, value: &MaybeRef<Object<'_>>, obj: pdf_writer::Obj<'_>) {
+        value.write_direct(obj, &mut self.ctx);
+    }
+
+    /// A source value as a host reference: the copy of the object it names, or a new object holding it where it is direct.
+    pub fn indirect(&mut self, value: &MaybeRef<Object<'_>>) -> Ref {
+        match value {
+            MaybeRef::Ref(r) => self.map(*r),
+            MaybeRef::NotRef(object) => {
+                let id = self.ctx.new_ref();
+                let mut chunk = Chunk::with_settings(self.ctx.chunk_settings);
+                object.write_direct(chunk.indirect(id), &mut self.ctx);
+                self.ctx.chunks.push(chunk);
+                id
+            }
+        }
+    }
+
+    /// Write `page` whole as `page_ref` under the host's page tree: its own entries as the source has them, the inheritable ones resolved through its page tree, `/StructParents` moved by the offset.
+    pub fn page(&mut self, page: &Page<'_>, page_ref: Ref) {
+        let mut chunk = Chunk::with_settings(self.ctx.chunk_settings);
+        let mut pdf_page = chunk.page(page_ref);
+        pdf_page
+            .media_box(convert_rect(&page.media_box()))
+            .crop_box(convert_rect(&page.crop_box()))
+            .parent(self.ctx.page_tree_parent_ref);
+        let rotate = match page.rotation() {
+            Rotation::None => 0,
+            Rotation::Horizontal => 90,
+            Rotation::Flipped => 180,
+            Rotation::FlippedHorizontal => 270,
+        };
+        if rotate != 0 {
+            pdf_page.rotate(rotate);
+        }
+        primitive::write_dict_except(page.raw(), pdf_page.deref_mut(), &mut self.ctx, &[b"Type", b"Parent", b"Resources", b"MediaBox", b"CropBox", b"Rotate"]);
+        serialize_resources(page.resources(), &mut self.ctx, &mut pdf_page);
+        pdf_page.finish();
+        self.ctx.chunks.push(chunk);
+    }
+
+    /// Copy everything the graft reached, in the order it was reached, and hand back the objects.
+    pub fn finish(mut self) -> Chunk {
+        let pdf = self.ctx.pdf;
+        write_dependencies(pdf, &mut self.ctx);
+        let mut global_chunk = Chunk::with_settings(self.ctx.chunk_settings);
+        for chunk in &self.ctx.chunks {
+            global_chunk.extend(chunk);
+        }
+        global_chunk
     }
 }
 

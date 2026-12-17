@@ -114,13 +114,66 @@ fn write_dict(
     ctx: &mut ExtractionContext<'_>,
     is_stream: bool,
 ) {
+    write_dict_except(hayro_dict, pdf_dict, ctx, if is_stream { &[LENGTH] } else { &[] });
+}
+
+/// forme: `write_dict` with the keys `skip` left out, and, under a graft, `/StructParent(s)` moved rather than dropped, a widget given a `/Contents` from its `/TU`, and a top-level field the form's `/DA` and `/Q`.
+pub(crate) fn write_dict_except(
+    hayro_dict: &dict::Dict<'_>,
+    pdf_dict: &mut Dict<'_>,
+    ctx: &mut ExtractionContext<'_>,
+    skip: &[&[u8]],
+) {
+    let graft = ctx.graft.clone();
     for (name, val) in hayro_dict.entries() {
-        if is_stream && name.deref() == LENGTH {
+        if skip.contains(&name.deref()) {
+            continue;
+        }
+        if let Some(hooks) = &graft
+            && (name.deref() == STRUCT_PARENT || name.deref() == STRUCT_PARENTS)
+        {
+            if let Some(key) = hayro_dict.get::<i32>(name.deref()) {
+                pdf_dict.pair(pdf_writer::Name(name.deref()), key + hooks.struct_parent_offset);
+            }
+            continue;
+        }
+
+        if let Some(hooks) = graft.as_ref().filter(|h| !h.renames.is_empty())
+            && name.deref() == b"DA"
+            && let Some(da) = hayro_dict.get::<object::String<'_>>(b"DA".as_slice())
+        {
+            pdf_dict.pair(pdf_writer::Name(b"DA"), pdf_writer::Str(&hooks.renamed(da.as_bytes())));
             continue;
         }
 
         if !IGNORE_KEYS.contains(name.deref()) {
             val.write_direct(pdf_dict.insert(pdf_writer::Name(name.deref())), ctx);
+        }
+    }
+    let Some(hooks) = graft else { return };
+    let widget = hayro_dict.get::<object::Name<'_>>(b"Subtype".as_slice()).is_some_and(|s| s.deref() == b"Widget");
+    // A widget's /Contents from its field's /TU (ISO 14289-2, 8.9.4.2 asks a widget for one or the other), the nearest /TU up its /Parent chain.
+    if widget && !hayro_dict.contains_key(b"Contents".as_slice()) {
+        let mut field = Some(hayro_dict.clone());
+        // ponytail: 32 levels of field tree, a cycle's guard; no real form is deeper.
+        for _ in 0..32 {
+            let Some(at) = field else { break };
+            if let Some(tu) = at.get::<object::String<'_>>(b"TU".as_slice()) {
+                pdf_dict.pair(pdf_writer::Name(b"Contents"), pdf_writer::Str(tu.as_bytes()));
+                break;
+            }
+            field = at.get::<dict::Dict<'_>>(b"Parent".as_slice());
+        }
+    }
+    // A top-level field: a widget or a field (`/FT`, or `/T` over `/Kids`) with no `/Parent`; its own `/DA` and `/Q` are the inherited ones' last stop.
+    let field = widget || hayro_dict.contains_key(b"FT".as_slice()) || (hayro_dict.contains_key(b"T".as_slice()) && hayro_dict.contains_key(b"Kids".as_slice()));
+    let top_field = field && !hayro_dict.contains_key(b"Parent".as_slice());
+    if top_field {
+        if let Some(da) = hooks.da.as_ref().filter(|_| !hayro_dict.contains_key(b"DA".as_slice())) {
+            pdf_dict.pair(pdf_writer::Name(b"DA"), pdf_writer::Str(&hooks.renamed(da)));
+        }
+        if let Some(q) = hooks.q.filter(|_| !hayro_dict.contains_key(b"Q".as_slice())) {
+            pdf_dict.pair(pdf_writer::Name(b"Q"), q);
         }
     }
 }

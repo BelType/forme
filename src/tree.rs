@@ -8,6 +8,7 @@
 use pdf_writer::{Finish, Name, Obj, Pdf, Ref, Str, TextStr};
 
 use crate::Refusal;
+use crate::appended::Grafted;
 use crate::list::{Attribute, DisplayList, Item, LinkItem, StructChild};
 use crate::read::Value;
 use crate::validate::PDF_1_7_NAMESPACE;
@@ -27,11 +28,11 @@ pub struct Tree {
     pub annots: Vec<Vec<Ref>>,
 }
 
-/// Write the tree, the ParentTree, the IDTree, the link annotations, the outline and the page labels.
+/// Write the tree, the ParentTree, the IDTree, the link annotations, the outline and the page labels, with the grafted sources' trees joined to it (`crate::appended`): `pages` holds the body's pages and then theirs.
 ///
 /// # Errors
 /// Two elements with one `/ID`, in the oracle's sentence. The tree's shape and every index it holds are the validator's, checked before.
-pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], mcids: &[Vec<usize>]) -> Result<Tree, Refusal> {
+pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], mcids: &[Vec<usize>], grafts: &[Grafted]) -> Result<Tree, Refusal> {
     let elements = &list.structure.elements;
     let page_count = list.pages.len();
     let mcid_of = |page: usize, item: usize| mcids[page].iter().position(|&at| at == item).unwrap_or(0) as i32;
@@ -61,7 +62,8 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
         id
     });
     let annot_refs: Vec<Ref> = links.iter().map(|_| next.bump()).collect();
-    let refs: Vec<Ref> = elements.iter().map(|_| next.bump()).collect();
+    // An element that stands for a grafted source is the object the source's root became.
+    let refs: Vec<Ref> = elements.iter().enumerate().map(|(i, _)| grafts.iter().find(|g| g.element == i).map_or_else(|| next.bump(), |g| g.fragment)).collect();
     let root = next.bump();
     let mut annots = vec![Vec::new(); page_count];
     for ((link, page), &id) in links.iter().zip(&annot_refs) {
@@ -92,7 +94,7 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
 
     let mut by_page: Vec<Vec<Option<Ref>>> = vec![Vec::new(); page_count];
     let mut by_annot: Vec<Option<Ref>> = Vec::new();
-    let mut ids: Vec<(Vec<u16>, &str, Ref)> = Vec::new();
+    let mut ids: Vec<(Vec<u16>, Vec<u8>, Ref)> = Vec::new();
     for (index, element) in elements.iter().enumerate() {
         let id = refs[index];
         let contents: Vec<(usize, usize)> = element.children.iter().filter_map(|c| if let StructChild::Content(c) = c { Some((c.page.0 as usize, c.item.0 as usize)) } else { None }).collect();
@@ -115,8 +117,11 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
         if one_page {
             dict.pair(Name(b"Pg"), pages[contents[0].0]);
         }
+        let graft = grafts.iter().find(|g| g.element == index);
         if let Some(lang) = element.lang.as_deref().filter(|l| !l.is_empty()) {
             dict.pair(Name(b"Lang"), Str(lang.as_bytes()));
+        } else if let Some(lang) = graft.and_then(|g| g.lang.as_deref()) {
+            dict.pair(Name(b"Lang"), Str(lang));
         }
         if let Some(alt) = element.alt.as_ref().filter(|a| !a.0.is_empty()) {
             text(dict.insert(Name(b"Alt")), &alt.0);
@@ -126,7 +131,7 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
         }
         if let Some(element_id) = element.id.as_deref().filter(|i| !i.is_empty()) {
             dict.pair(Name(b"ID"), Str(element_id.as_bytes()));
-            ids.push((element_id.encode_utf16().collect(), element_id, id));
+            ids.push((element_id.encode_utf16().collect(), element_id.as_bytes().to_vec(), id));
         }
         match element.attributes.as_deref().unwrap_or_default() {
             [] => {}
@@ -142,6 +147,9 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
             dict.insert(Name(b"Ref")).array().items(targets.iter().map(|t| refs[t.0 as usize]));
         }
         let mut kids = dict.insert(Name(b"K")).array();
+        if let Some(graft) = graft {
+            kids.items(graft.kids.iter().copied());
+        }
         for child in &element.children {
             match child {
                 StructChild::Element(c) => {
@@ -187,7 +195,12 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
                 nums.item((page_count + order) as i32).item(*owner);
             }
         }
+        for (key, value) in grafts.iter().flat_map(|g| &g.parent_tree) {
+            nums.item(*key).item(*value);
+        }
     }
+    // A grafted source's ids join the body's; a key is a byte string, each byte one code unit.
+    ids.extend(grafts.iter().flat_map(|g| &g.ids).map(|(k, r)| (k.iter().map(|&b| u16::from(b)).collect(), k.clone(), *r)));
 
     // A name tree's keys are sorted by byte value (ISO 32000-2 §7.9.6): the ids by code unit, as the oracle sorts them.
     ids.sort_by(|a, b| a.0.cmp(&b.0));
@@ -199,7 +212,7 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
         let mut dict = pdf.indirect(id_tree).dict();
         let mut names = dict.insert(Name(b"Names")).array();
         for (_, element_id, id) in &ids {
-            names.item(Str(element_id.as_bytes())).item(*id);
+            names.item(Str(element_id)).item(*id);
         }
     }
 
@@ -213,16 +226,28 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
             if let Some(older) = older {
                 namespaces.item(older);
             }
+            namespaces.items(grafts.iter().flat_map(|g| g.namespaces.iter().copied()));
             namespaces.finish();
         }
-        if let Some(role_map) = &list.structure.role_map {
+        let grafted_roles: Vec<&(Vec<u8>, Vec<u8>)> = grafts.iter().flat_map(|g| &g.role_map).collect();
+        if list.structure.role_map.is_some() || !grafted_roles.is_empty() {
             let mut map = dict.insert(Name(b"RoleMap")).dict();
-            for entry in role_map {
+            for entry in list.structure.role_map.iter().flatten() {
                 map.pair(Name(entry.custom.as_bytes()), Name(entry.mapped.as_bytes()));
+            }
+            for (custom, mapped) in grafted_roles {
+                map.pair(Name(custom), Name(mapped));
+            }
+        }
+        let class_map: Vec<&(Vec<u8>, Ref)> = grafts.iter().flat_map(|g| &g.class_map).collect();
+        if !class_map.is_empty() {
+            let mut map = dict.insert(Name(b"ClassMap")).dict();
+            for (name, id) in class_map {
+                map.pair(Name(name), *id);
             }
         }
         dict.pair(Name(b"ParentTree"), parent_tree);
-        dict.pair(Name(b"ParentTreeNextKey"), (page_count + by_annot.len()) as i32);
+        dict.pair(Name(b"ParentTreeNextKey"), grafts.last().map_or((page_count + by_annot.len()) as i32, |g| g.next_key));
         if let Some(id_tree) = id_tree {
             dict.pair(Name(b"IDTree"), id_tree);
         }
@@ -230,7 +255,7 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
 
     // Each bookmark's destination: its heading's element, or in a 1.7 file the heading's page.
     let heads: Vec<Ref> = list.outline.iter().map(|h| if pdf17 { pages[h.page.0 as usize] } else { refs[h.element.0 as usize] }).collect();
-    let outlines = outline(pdf, next, list, &heads);
+    let outlines = outline(pdf, next, list, &heads, grafts);
     let page_labels = page_labels(pdf, next, list);
     Ok(Tree { root, outlines, page_labels, annots })
 }
@@ -296,7 +321,9 @@ fn descendants(node: &Node) -> i32 {
 
 /// The outline, nested by level as `treeOf` nests it, every item open, allocated depth first and then the `/Outlines` dictionary.
 /// `heads` is each entry's destination, by its index in `list.outline`.
-fn outline(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, heads: &[Ref]) -> Option<Ref> {
+/// A grafted source's bookmark keeps the object its outline was hung from, with that outline under it.
+fn outline(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, heads: &[Ref], grafts: &[Grafted]) -> Option<Ref> {
+    let bookmark = |entry: usize| grafts.iter().find_map(|g| g.bookmark.filter(|b| b.0 == entry));
     if list.outline.is_empty() {
         return None;
     }
@@ -315,20 +342,22 @@ fn outline(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, heads: &[Ref]) -> 
         siblings.push(node);
         open.push(entry);
     }
-    fn allocate(node: &mut Node, next: &mut Ref) {
-        node.id = next.bump();
+    fn allocate(node: &mut Node, next: &mut Ref, fixed: &dyn Fn(usize) -> Option<Ref>) {
+        node.id = fixed(node.entry).unwrap_or_else(|| next.bump());
         for kid in &mut node.kids {
-            allocate(kid, next);
+            allocate(kid, next, fixed);
         }
     }
     for root in &mut roots {
-        allocate(root, next);
+        allocate(root, next, &|entry| bookmark(entry).map(|b| b.1));
     }
     let outlines = next.bump();
-    fn fill(pdf: &mut Pdf, list: &DisplayList, refs: &[Ref], nodes: &[Node], parent: Ref) {
+    type Nested<'a> = &'a dyn Fn(usize) -> Option<(Ref, Ref, i32)>;
+    fn fill(pdf: &mut Pdf, list: &DisplayList, refs: &[Ref], nodes: &[Node], parent: Ref, nested: Nested) {
         for (at, node) in nodes.iter().enumerate() {
             let heading = &list.outline[node.entry];
-            let count = descendants(node);
+            let grafted = nested(node.entry);
+            let count = descendants(node) + grafted.map_or(0, |g| g.2);
             let mut item = pdf.indirect(node.id).dict();
             text(item.insert(Name(b"Title")), &heading.title.0);
             item.pair(Name(b"Parent"), parent);
@@ -340,8 +369,10 @@ fn outline(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, heads: &[Ref]) -> 
             }
             if let (Some(first), Some(last)) = (node.kids.first(), node.kids.last()) {
                 item.pair(Name(b"First"), first.id).pair(Name(b"Last"), last.id);
+            } else if let Some((first, last, _)) = grafted {
+                item.pair(Name(b"First"), first).pair(Name(b"Last"), last);
             }
-            if count > 0 {
+            if count != 0 {
                 item.pair(Name(b"Count"), count);
             }
             let mut dest = item.insert(Name(b"Dest")).array();
@@ -351,11 +382,12 @@ fn outline(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, heads: &[Ref]) -> 
             dest.push().primitive(pdf_writer::Null);
             dest.finish();
             item.finish();
-            fill(pdf, list, refs, &node.kids, node.id);
+            fill(pdf, list, refs, &node.kids, node.id, nested);
         }
     }
-    fill(pdf, list, heads, &roots, outlines);
-    let total: i32 = roots.iter().map(|r| 1 + descendants(r)).sum();
+    let nested = |entry: usize| bookmark(entry).and_then(|b| b.2);
+    fill(pdf, list, heads, &roots, outlines, &nested);
+    let total: i32 = roots.iter().map(|r| 1 + descendants(r) + nested(r.entry).map_or(0, |g| g.2.max(0))).sum();
     pdf.indirect(outlines).dict().pair(Name(b"Type"), Name(b"Outlines")).pair(Name(b"First"), roots[0].id).pair(Name(b"Last"), roots[roots.len() - 1].id).pair(Name(b"Count"), total);
     Some(outlines)
 }
