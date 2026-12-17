@@ -186,6 +186,7 @@ impl DisplayList {
             keys.extend(raster.jpeg.as_deref());
         }
         keys.extend(r.emoji.values().filter_map(|e| e.blob.as_deref()));
+        keys.extend(r.appended.iter().flatten().map(|a| a.blob.as_str()));
         if let Some(colour) = &self.writing.colour {
             keys.push(&colour.profiles.cmyk);
             keys.push(&colour.profiles.srgb);
