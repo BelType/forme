@@ -225,7 +225,9 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, blobs: &Blobs, p
             let (spec, file) = (next.bump(), next.bump());
             let bytes = &blobs[&source.blob];
             pdf.embedded_file(file, bytes).subtype(pdf_writer::Name(b"application/pdf")).params().size(bytes.len() as i32);
-            pdf.file_spec(spec).path(Str(name.as_bytes())).unic_file(TextStr(&name)).embedded_file_with_unicode(file).association_kind(AssociationKind::Source);
+            // Its `/Desc`, which PDF/UA-2 8.14.1 asks of an attachment, in the author's words: the object's alt, its bookmark's title, which a PDF/UA claim requires; the file name where there is none.
+            let desc = entry.map_or_else(|| name.clone(), |e| list.outline[e].title.lossy());
+            pdf.file_spec(spec).path(Str(name.as_bytes())).unic_file(TextStr(&name)).description(TextStr(&desc)).embedded_file_with_unicode(file).association_kind(AssociationKind::Source);
             (name, spec)
         });
         grafted.push(Grafted { element, fragment, pages: refs, kids, lang, parent_tree, next_key: offset + next_key, ids, role_map, class_map, namespaces, bookmark, attachment });
