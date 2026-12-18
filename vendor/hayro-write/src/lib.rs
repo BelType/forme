@@ -201,6 +201,8 @@ pub struct GraftHooks {
     pub q: Option<i32>,
     /// The `/DR` font names renamed in this source's `/DA` strings, old to new, where another source's resources already hold the name.
     pub renames: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The signed signature fields the copy unsigned, counted as they are written (second round, 2026-12-17): any, and the writer attaches the signed original.
+    pub unsigned: std::rc::Rc<std::cell::Cell<u32>>,
 }
 
 impl GraftHooks {
