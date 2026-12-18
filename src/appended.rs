@@ -2,7 +2,8 @@
 //!
 //! - **Pages whole**: each page copied by forme's copy of `hayro-write` (`Graft`) under the host's page tree, its streams raw under their own filters, its `/Annots` kept, its `/StructParents` and every annotation's `/StructParent` moved past the keys the ParentTree already holds.
 //! - **The tree**: the source's root element, a `Document`, or its `StructTreeRoot` where there is none, becomes the list's fragment element (`DocumentFragment`, `Part` in a 1.7 file): every reference to either is the fragment, so the source's elements hang from it as they hung from their root. The ParentTree's entries, flattened, the IDTree's, the RoleMap's, the ClassMap's and the namespaces join the host's.
-//! - **The form**: the `/Fields` and `/CO` join the host's `/AcroForm`, `/SigFlags` is or-ed, the form's `/DA` and `/Q` are written on its top-level fields, which no longer inherit them, a `/DR` font name another source already holds is renamed in this source's `/DA` strings, and a widget with a `/TU` and no `/Contents` gets one (PDF/UA-2 8.9.4.2).
+//! - **The form**: the `/Fields` and `/CO` join the host's `/AcroForm`, `/SigFlags` is or-ed, the form's `/DA` and `/Q` are written on its top-level fields, which no longer inherit them, a `/DR` font name another source already holds is renamed in this source's `/DA` strings, a widget with a `/TU` and no `/Contents` gets one (PDF/UA-2 8.9.4.2), and a field with no `/TU` gets one from its widget's `/Contents` (PDF/UA-1 7.18.1).
+//! - **A signed source**: its signature fields arrive unsigned, their `/V` dropped and their widgets drawn empty, and the original is carried whole as the fragment's associated file, relationship `Source`, and in the catalog's `/EmbeddedFiles` (second round, 2026-12-17).
 //! - **Dropped**: the source's catalog, Info, Metadata, OpenAction, ViewerPreferences, OutputIntents and PageLabels, which nothing copied reaches.
 
 use std::collections::BTreeMap;
@@ -10,7 +11,8 @@ use std::collections::BTreeMap;
 use hayro_syntax::object::{Array, Dict, MaybeRef, Name, ObjRef, Object, String as PdfString};
 use hayro_syntax::{LoadPdfError, Pdf as Source};
 use hayro_write::{Graft, GraftHooks};
-use pdf_writer::{Pdf, Ref};
+use pdf_writer::types::AssociationKind;
+use pdf_writer::{Pdf, Ref, Str, TextStr};
 
 use crate::Refusal;
 use crate::list::{Blobs, DisplayList, Item};
@@ -39,6 +41,8 @@ pub struct Grafted {
     pub namespaces: Vec<Ref>,
     /// The bookmark the list gives the source.
     pub bookmark: Option<Bookmark>,
+    /// A signed source's original, attached: its file name and its file specification.
+    pub attachment: Option<(String, Ref)>,
 }
 
 /// The sources' forms and destinations merged: what the catalog writes.
@@ -83,6 +87,7 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, blobs: &Blobs, p
             da: acro.as_ref().and_then(|a| a.get::<PdfString<'_>>(b"DA")).map(|s| s.as_bytes().to_vec()),
             q: acro.as_ref().and_then(|a| a.get::<i32>(b"Q")),
             renames,
+            unsigned: Default::default(),
         };
         let mut graft = Graft::new(&file, Box::new(|| next.bump()), pages_id, hooks.clone());
 
@@ -214,7 +219,16 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, blobs: &Blobs, p
         }
 
         pdf.extend(&graft.finish());
-        grafted.push(Grafted { element, fragment, pages: refs, kids, lang, parent_tree, next_key: offset + next_key, ids, role_map, class_map, namespaces, bookmark });
+        // A signed source, its signatures unsigned in the copy: the original carried whole, where they still verify, as the fragment's associated file, its relationship `Source` (second round, 2026-12-17).
+        let attachment = (hooks.unsigned.get() > 0).then(|| {
+            let name = url.split(['?', '#']).next().unwrap_or_default().rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("appended.pdf").to_owned();
+            let (spec, file) = (next.bump(), next.bump());
+            let bytes = &blobs[&source.blob];
+            pdf.embedded_file(file, bytes).subtype(pdf_writer::Name(b"application/pdf")).params().size(bytes.len() as i32);
+            pdf.file_spec(spec).path(Str(name.as_bytes())).unic_file(TextStr(&name)).embedded_file_with_unicode(file).association_kind(AssociationKind::Source);
+            (name, spec)
+        });
+        grafted.push(Grafted { element, fragment, pages: refs, kids, lang, parent_tree, next_key: offset + next_key, ids, role_map, class_map, namespaces, bookmark, attachment });
         offset += next_key;
     }
     form.dests.sort_by(|a, b| a.0.cmp(&b.0));

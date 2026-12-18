@@ -123,6 +123,10 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
         } else if let Some(lang) = graft.and_then(|g| g.lang.as_deref()) {
             dict.pair(Name(b"Lang"), Str(lang));
         }
+        // A signed source's original, associated with its fragment; `/AF` is PDF 2.0's, so a 1.7 file lists it in `/EmbeddedFiles` alone.
+        if let Some((_, spec)) = graft.and_then(|g| g.attachment.as_ref()).filter(|_| !pdf17) {
+            dict.insert(Name(b"AF")).array().item(*spec);
+        }
         if let Some(alt) = element.alt.as_ref().filter(|a| !a.0.is_empty()) {
             text(dict.insert(Name(b"Alt")), &alt.0);
         }

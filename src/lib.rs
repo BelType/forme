@@ -179,12 +179,20 @@ pub fn write_trusting(list: &DisplayList, blobs: &Blobs, verified: &dyn Fn(&str)
             }
         }
     }
-    if !form.dests.is_empty() {
+    // A signed source's original, in the name tree a reader lists attachments from, keyed by its file name, sorted, a repeated name given its source's number.
+    let mut files: Vec<(String, Ref)> = grafts.iter().enumerate().filter_map(|(n, g)| g.attachment.as_ref().map(|(name, spec)| (if grafts[..n].iter().any(|h| h.attachment.as_ref().is_some_and(|a| &a.0 == name)) { format!("{n} {name}") } else { name.clone() }, *spec))).collect();
+    files.sort();
+    if !form.dests.is_empty() || !files.is_empty() {
         let mut names = catalog.insert(Name(b"Names")).dict();
-        let mut dests = names.insert(Name(b"Dests")).dict();
-        let mut array = dests.insert(Name(b"Names")).array();
-        for (name, id) in &form.dests {
-            array.item(Str(name)).item(*id);
+        for (key, entries) in [(b"Dests".as_slice(), form.dests.iter().map(|(k, r)| (k.as_slice(), *r)).collect::<Vec<_>>()), (b"EmbeddedFiles".as_slice(), files.iter().map(|(k, r)| (k.as_bytes(), *r)).collect())] {
+            if entries.is_empty() {
+                continue;
+            }
+            let mut tree = names.insert(Name(key)).dict();
+            let mut array = tree.insert(Name(b"Names")).array();
+            for (name, id) in entries {
+                array.item(Str(name)).item(id);
+            }
         }
     }
     catalog.finish();
