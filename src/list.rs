@@ -2,7 +2,7 @@
 //!
 //! Every struct is read by hand ([`crate::read`]) and refuses a field it does not name, so a field added on the JavaScript side is a parse failure here and never a silent omission, and `version` is read before anything else and refused unless it is 8 ([`parse`]). The list arrives as the JSON `JSON.stringify` makes of it with `resources.blobs` removed, which is the fixture format's list file; the blobs arrive beside it, keyed by their names ([`Blobs`]). JSON hides seven sharp edges, and each binds here:
 //!
-//! - **Offsets are UTF-16 code units.** `text`, `segments.start` and `glyphs.clusters` count UTF-16 code units, so a text the writer writes is a [`Utf16`], the one string type that takes the lone surrogate `JSON.stringify` writes as `\udXXX` and a DOM text can hold ([`crate::read`]).
+//! - **Offsets are UTF-16 code units.** `text`, `segments.start` and `glyphs.clusters` count UTF-16 code units, so a text the writer writes is a [`Utf16`], the one string type that keeps the lone surrogate `JSON.stringify` writes as `\udXXX` and a DOM text can hold; a plain string reads it as U+FFFD ([`crate::read`]).
 //! - **Numbers are doubles, parsed exactly.** Rust's correctly rounded `f64::from_str` on each literal, as serde_json with `float_roundtrip` read it ([`crate::read`]), so every number is the double JavaScript parsed, and every number of the list is a [`Num`], which writes an integral value back as JSON writes it, `-0` as `0`.
 //! - **`round3` is JavaScript's rounding.** `Math.round(n * 1000) / 1000`, and every other `Math.round(n * k) / k` the writer uses, rounds a half toward positive infinity, where Rust's `f64::round` rounds it away from zero; forme's is [`crate::content::js_round`].
 //! - **A number token is written as pdf-lib writes it**, by [`crate::content::js_number`]: the shortest round-trip decimal with no exponent, and `-0` written `0`.
@@ -63,7 +63,7 @@ impl Read for Num {
 
 /// A text as JavaScript holds it, in UTF-16 code units, a lone surrogate included: the strings the writer writes as text (a run's `text`, an `/ActualText`, a title, a link's `/Contents`, an `/Alt`, an `/E`), whose offsets the list counts in code units.
 ///
-/// The one string type that takes a lone surrogate, which `JSON.stringify` writes as `\udXXX` and the reader keeps as the code unit it names ([`Value::Lone`]); every other string field refuses one.
+/// The one string type that keeps a lone surrogate, which `JSON.stringify` writes as `\udXXX` and the reader holds as the code unit it names ([`Value::Lone`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Utf16(pub Vec<u16>);
 
@@ -1431,8 +1431,21 @@ impl Attribute {
 impl Read for Attribute {
     fn read(v: &Value) -> Result<Self, String> {
         match v {
-            Value::Object(_) if v.has_lone() => Err("a lone surrogate in a string that is not a text".into()),
-            Value::Object(members) => Ok(Attribute(members.clone())),
+            Value::Object(members) => {
+                let mut members = members.clone();
+                for (key, value) in &mut members {
+                    // A header is an element's `id`, read as that `id` is; every other string here is a fixed word.
+                    if let (true, Value::Array(headers)) = (key == "Headers", &mut *value) {
+                        for header in headers.iter_mut().filter(|h| matches!(h, Value::Lone(_))) {
+                            *header = Value::Str(String::read(header)?);
+                        }
+                    }
+                    if value.has_lone() {
+                        return Err("a lone surrogate in a string that is not a text".into());
+                    }
+                }
+                Ok(Attribute(members))
+            }
             other => Err(invalid(other, "an attribute object")),
         }
     }
@@ -1725,11 +1738,11 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_surrogate_is_read_into_a_text_and_refused_elsewhere() {
+    fn a_lone_surrogate_is_kept_in_a_text_and_replaced_in_a_string() {
         assert_eq!(read::<Utf16>(r#""a\ud800bé\n""#).unwrap().0, vec![0x61, 0xD800, 0x62, 0xE9, 0x0A]);
         assert_eq!(read::<Utf16>(r#""a😀""#).unwrap().0, vec![0x61, 0xD83D, 0xDE00]);
         assert_eq!(json_string(&[0x61, 0xD800, 0x62]), r#""a\ud800b""#);
-        assert_eq!(read::<String>(r#""a\ud800b""#).unwrap_err(), "a lone surrogate in a string that is not a text");
+        assert_eq!(read::<String>(r#""a\ud800b""#).unwrap(), "a\u{FFFD}b");
     }
 
     #[test]

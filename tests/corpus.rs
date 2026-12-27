@@ -896,3 +896,42 @@ fn a_list_that_cannot_be_written_is_refused_by_name() {
     let image = facsimile.pages[0].items.iter().position(|i| matches!(i, Item::Image(_))).unwrap();
     refused("facsimile", &|v| { v["resources"]["images"]["0"].as_object_mut().unwrap().remove("blob"); }, "the facsimile 0 (object[0]) names no file".into(), Some(image));
 }
+
+/// A list from a committed one with its JSON changed by `edit`, each `LONE` in it then half a surrogate pair.
+fn halved(name: &str, edit: impl Fn(&mut Value)) -> Result<DisplayList, Refusal> {
+    let mut value: Value = serde_json::from_str(&text_of(name)).unwrap();
+    edit(&mut value);
+    list::parse(&value.to_string().replace("LONE", "\\ud800"))
+}
+
+#[test]
+fn half_a_surrogate_pair_in_any_text_reads_as_the_replacement_character() {
+    let list = halved("facsimile", |v| v["resources"]["images"]["0"]["alt"] = serde_json::json!("aLONE")).unwrap();
+    assert_eq!(serde_json::to_value(&list).unwrap()["resources"]["images"]["0"]["alt"], "a\u{FFFD}");
+    let list = halved("roads", |v| {
+        for page in v["pages"].as_array_mut().unwrap() {
+            for item in page["items"].as_array_mut().unwrap() {
+                if item["target"].get("uri").is_some() {
+                    item["target"]["uri"] = serde_json::json!("https://LONE");
+                }
+            }
+        }
+    }).unwrap();
+    assert!(serde_json::to_string(&list).unwrap().contains("\"uri\":\"https://\u{FFFD}\""));
+    let list = halved("cast", |v| {
+        v["resources"]["forms"]["#mLONE"] = serde_json::json!({ "bbox": [0, 0, 1, 1], "items": [] });
+        drawn(v, form("#mLONE"));
+    }).unwrap();
+    assert!(list.resources.forms.contains_key("#m\u{FFFD}"));
+    assert_eq!(validate(&list, &read_blobs(&list, &lists().join("blobs")).unwrap()), Ok(()));
+    let list = halved("cast", |v| {
+        v["structure"]["elements"][1]["id"] = serde_json::json!("hLONE");
+        v["structure"]["elements"][2]["attributes"] = serde_json::json!([{ "O": "Table", "Headers": ["hLONE"] }]);
+    }).unwrap();
+    let headers = list.structure.elements[2].attributes.as_ref().unwrap()[0].get("Headers").unwrap();
+    assert_eq!(*headers, forme::read::Value::Array(vec![forme::read::Value::Str(list.structure.elements[1].id.clone().unwrap())]));
+    assert_eq!(list.structure.elements[1].id.as_deref(), Some("h\u{FFFD}"));
+    // The members that take a fixed word stay strict.
+    assert!(halved("cast", |v| v["pages"][0]["items"][0]["kind"] = serde_json::json!("tagLONE")).is_err());
+    assert!(halved("cast", |v| v["structure"]["elements"][2]["attributes"] = serde_json::json!([{ "O": "Table", "Scope": "RowLONE" }])).is_err());
+}

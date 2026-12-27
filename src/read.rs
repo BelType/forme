@@ -3,7 +3,7 @@
 //! The parser takes RFC 8259 JSON and nothing looser: no leading zero, no trailing comma, no control character in a string, nothing after the value, and no nesting deeper than serde_json's limit of 128. Its three sharp edges are the list's:
 //!
 //! - **A number is the double JavaScript parsed.** The literal is checked against JSON's grammar, then read by Rust's `f64::from_str`, which rounds correctly, as serde_json with `float_roundtrip` does (`tests/corpus.rs` holds the two equal, bit for bit, on every number of the corpus). A literal past the largest double is refused, as serde_json refuses it.
-//! - **A string may hold a lone surrogate**, which `JSON.stringify` writes as `\udXXX` and a DOM text can hold. Such a string is a [`Value::Lone`], kept as UTF-16 code units, and only a [`crate::list::Utf16`] field takes it; every other string field refuses it, as serde_json's `String` did.
+//! - **A string may hold a lone surrogate**, which `JSON.stringify` writes as `\udXXX` and a DOM text can hold. Such a string is a [`Value::Lone`], kept as UTF-16 code units. A [`crate::list::Utf16`] field keeps them; a plain string field and an object's key read each half as U+FFFD; only a member that takes one of a few fixed words ([`str_of`]) refuses it.
 //! - **An object keeps its members in the order written**, so a struct can refuse the first key it does not name and an attribute object can be written in its own order.
 //!
 //! A refusal names where it is as a JSON pointer, `at /pages/0/items/3: missing field `kind``; a syntax error names its byte.
@@ -112,7 +112,7 @@ impl Parser<'_> {
                         if self.peek() != Some(b'"') {
                             return Err(self.err("expected a key"));
                         }
-                        let Value::Str(key) = self.string()? else { return Err(self.err("a lone surrogate in a key")) };
+                        let key = String::read(&self.string()?)?;
                         self.ws();
                         if !self.eat(b':') {
                             return Err(self.err("expected `:`"));
@@ -267,7 +267,7 @@ pub fn invalid(found: &Value, expected: &str) -> String {
     format!("invalid type: {}, expected {expected}", found.what())
 }
 
-/// A string value, as a `&str`.
+/// A string that takes a fixed word, as a `&str`.
 ///
 /// # Errors
 /// A value that is not a string, or holds a lone surrogate.
@@ -351,9 +351,13 @@ impl Read for bool {
     }
 }
 
+/// Half a surrogate pair reads as U+FFFD, as the text of a run is written.
 impl Read for String {
     fn read(v: &Value) -> Result<Self, String> {
-        str_of(v).map(str::to_string)
+        match v {
+            Value::Lone(units) => Ok(String::from_utf16_lossy(units)),
+            v => str_of(v).map(str::to_string),
+        }
     }
 }
 
