@@ -1007,3 +1007,12 @@ fn one_file_under_two_urls_is_one_form_and_the_next_file_another() {
         assert!(String::from_utf8_lossy(&form.decoded().unwrap()).contains(colour), "source {source} draws its own page");
     }
 }
+
+#[test]
+fn a_facsimile_page_whose_content_cannot_be_decoded_is_refused() {
+    for entries in ["/Filter /ASCII85Decode", "/Filter /Bogus", "/Filter [/FlateDecode /Bogus]"] {
+        let broken = one_page(entries, b"garbage");
+        let (list, blobs) = facsimiles(&[("https://a.test/broken.pdf", &broken)]);
+        assert_eq!(write(&list, &blobs).unwrap_err().message, "caster: the facsimile at object[0] names https://a.test/broken.pdf, whose page 1 carries content that cannot be decoded; save the file again", "{entries}");
+    }
+}

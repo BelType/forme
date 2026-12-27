@@ -3,14 +3,14 @@
 //! - **One form per distinct page of a distinct file**: the oracle's dedupe key, a SHA-256 over the file's bytes and `facsimile|page=<index>`, in the images' one table, so a facsimile is named `Fc<n>`, n the count of XObjects before it, after every image of the list and before the raster fallbacks.
 //! - **One copy per file**: the pages of one source are copied by one call of `hayro-write`, so a font two pages share is written once, as the oracle's one `embedPages` call per file does. The same bytes under two URLs are one file.
 //! - **The form is pdf-lib's**: `/BBox` the crop box (the media box where there is none), `/Matrix` the move of that box to the origin, the content wrapped in two `q … Q` pairs, no `/Group`; forme's copy of `hayro-write` writes it so (`vendor/hayro-write`, `NOTICE`). The page draws it with the unit-square scale of `imageOperators`, from the box's width and height as the source file writes them.
-//! - **Refusals**: an encrypted file, read off the trailer's `/Encrypt` (forme's copy of `hayro-syntax` has no crypto), a file that is not a PDF, and a page past the file's end, in the sentences of the oracle's `loadFacsimiles`, which refuses all three before the list. The rotation and the unembedded fonts are that inspection's alone, as in the oracle's writer.
+//! - **Refusals**: an encrypted file, read off the trailer's `/Encrypt` (forme's copy of `hayro-syntax` has no crypto), a file that is not a PDF, a page past the file's end and a page whose content does not decode, the first three in the sentences of the oracle's `loadFacsimiles`, which refuses them before the list. The rotation and the unembedded fonts are that inspection's alone, as in the oracle's writer.
 
 use std::collections::BTreeMap;
 
 use hayro_syntax::object::dict::keys::{CROP_BOX, MEDIA_BOX, PARENT};
 use hayro_syntax::object::{Array, Dict};
 use hayro_syntax::{LoadPdfError, Pdf as Source};
-use hayro_write::{ChunkSettings, ExtractionQuery};
+use hayro_write::{ChunkSettings, ExtractionError, ExtractionQuery};
 use pdf_writer::{Pdf, Ref};
 use sha2::{Digest, Sha256};
 
@@ -29,7 +29,7 @@ struct Wanted {
 /// Embed the facsimiles among `sources`, in their order, each list key mapped to its form in `images`.
 ///
 /// # Errors
-/// An encrypted file, a file that is not a PDF, a page past the file's end, or a page with no box, each naming the element.
+/// An encrypted file, a file that is not a PDF, a page past the file's end, a page with no box, or a page whose content does not decode, each naming the element.
 pub fn write(pdf: &mut Pdf, next: &mut Ref, blobs: &Blobs, sources: &[(u32, &ImageSource)], images: &mut Images, by_hash: &mut BTreeMap<String, usize>) -> Result<(), Refusal> {
     // By the source's URL, in the order of first appearance, as the oracle's `wanted` map.
     let mut files: Vec<(&str, &ImageSource, Vec<Wanted>)> = Vec::new();
@@ -77,7 +77,10 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, blobs: &Blobs, sources: &[(u32, &Ima
         let extracted = hayro_write::extract(&file, Box::new(|| next.bump()), ChunkSettings::default(), |_| {}, &queries).map_err(|e| Refusal::new(format!("caster: the facsimile at {at} names {url}, which cannot be copied: {e:?}")))?;
         pdf.extend(&extracted.chunk);
         for ((wanted, root), (width, height)) in group.into_iter().zip(extracted.root_refs).zip(sizes) {
-            let id = root.map_err(|e| Refusal::new(format!("caster: the facsimile at {at} names {url}, which cannot be copied: {e:?}")))?;
+            let id = root.map_err(|e| Refusal::new(match e {
+                ExtractionError::UndecodableContent => format!("caster: the facsimile at {at} names {url}, whose page {} carries content that cannot be decoded; save the file again", wanted.index + 1),
+                e => format!("caster: the facsimile at {at} names {url}, which cannot be copied: {e:?}"),
+            }))?;
             let info = ImageInfo { path: "form", filter: "FlateDecode", bits_per_component: 0, color_space: "n/a", has_s_mask: false, decode: None, width, height, interpolate: false, bytes_out: 0, decode_ms: 0.0, encode_ms: 0.0, icc: "none", gamma_only: false };
             let index = images.xobjects.len();
             images.xobjects.push(XObject { id, name: format!("Fc{}", by_hash.len()), hash: wanted.hash.clone(), info });

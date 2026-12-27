@@ -20,7 +20,7 @@ use flate2::write::ZlibEncoder;
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Object;
 use hayro_syntax::object::dict::keys::{
-    COLORSPACE, CONTENTS, EXT_G_STATE, FONT, GROUP, PATTERN, PROPERTIES, SHADING, XOBJECT,
+    COLORSPACE, CONTENTS, EXT_G_STATE, FILTER, FONT, GROUP, PATTERN, PROPERTIES, SHADING, XOBJECT,
 };
 pub use hayro_syntax::object::{MaybeRef, ObjRef};
 use hayro_syntax::page::{Page, Resources, Rotation};
@@ -123,6 +123,8 @@ impl ExtractionQuery {
 pub enum ExtractionError {
     /// An invalid page index was given.
     InvalidPageIndex(usize),
+    /// forme: a content stream of the page does not decode, or names a filter that is none; upstream leaves it out.
+    UndecodableContent,
 }
 
 /// The result of an extraction.
@@ -511,9 +513,14 @@ where
     let mut chunk = Chunk::with_settings(ctx.chunk_settings);
     // forme: the content as pdf-lib's `embedPages` writes it after Caster's reopen, so the form is the oracle's: the page normalised twice (a `q` stream before and a `Q` stream after, once on the reopen and once on the copy), and every stream decoded and followed by a newline.
     let mut content = b"q\n\nq\n\n".to_vec();
+    // forme: a stream that does not decode is an error, where upstream leaves it out. A filter whose name is none drops out of `filters`, and its bytes would pass through as they are.
+    let mut undecodable = false;
     let mut push = |stream: hayro_syntax::object::Stream<'_>| {
-        if let Ok(data) = stream.decoded() {
-            content.extend_from_slice(&data);
+        let dict = stream.dict();
+        let named = dict.get::<hayro_syntax::object::Array<'_>>(FILTER).map_or_else(|| usize::from(dict.contains_key(FILTER)), |a| a.raw_iter().count());
+        match stream.decoded() {
+            Ok(data) if stream.filters().len() == named => content.extend_from_slice(&data),
+            _ => undecodable = true,
         }
         content.push(b'\n');
     };
@@ -521,6 +528,9 @@ where
         push(stream);
     } else if let Some(array) = page.raw().get::<hayro_syntax::object::Array<'_>>(CONTENTS) {
         array.iter::<hayro_syntax::object::Stream<'_>>().for_each(push);
+    }
+    if undecodable {
+        return Err(ExtractionError::UndecodableContent);
     }
     content.extend_from_slice(b"Q\n\nQ\n\n");
     let encoded_stream = deflate_encode(&content);
