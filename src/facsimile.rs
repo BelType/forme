@@ -1,7 +1,7 @@
 //! The facsimile: a page of another PDF carried into the file as a Form XObject, vectors, fonts and all, ported from Caster's `src/images/facsimile.ts` (`reopenFacsimile`, `embedFacsimiles`) and *a `<beltype-facsimile>` is a figure whose content is a Form XObject* (Caster's DESIGN.md S80).
 //!
 //! - **One form per distinct page of a distinct file**: the oracle's dedupe key, a SHA-256 over the file's bytes and `facsimile|page=<index>`, in the images' one table, so a facsimile is named `Fc<n>`, n the count of XObjects before it, after every image of the list and before the raster fallbacks.
-//! - **One copy per file**: the pages of one source are copied by one call of `hayro-write`, so a font two pages share is written once, as the oracle's one `embedPages` call per file does.
+//! - **One copy per file**: the pages of one source are copied by one call of `hayro-write`, so a font two pages share is written once, as the oracle's one `embedPages` call per file does. The same bytes under two URLs are one file.
 //! - **The form is pdf-lib's**: `/BBox` the crop box (the media box where there is none), `/Matrix` the move of that box to the origin, the content wrapped in two `q … Q` pairs, no `/Group`; forme's copy of `hayro-write` writes it so (`vendor/hayro-write`, `NOTICE`). The page draws it with the unit-square scale of `imageOperators`, from the box's width and height as the source file writes them.
 //! - **Refusals**: an encrypted file, read off the trailer's `/Encrypt` (forme's copy of `hayro-syntax` has no crypto), a file that is not a PDF, and a page past the file's end, in the sentences of the oracle's `loadFacsimiles`, which refuses all three before the list. The rotation and the unembedded fonts are that inspection's alone, as in the oracle's writer.
 
@@ -45,6 +45,11 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, blobs: &Blobs, sources: &[(u32, &Ima
             images.of_source.insert(key, at);
             continue;
         }
+        // Across every file and not this URL's alone: the same bytes under two URLs are one form, or two forms would take one name.
+        if let Some(same) = files.iter_mut().flat_map(|f| &mut f.2).find(|w| w.hash == hash) {
+            same.keys.push(key);
+            continue;
+        }
         let at = match files.iter().position(|(url, _, _)| *url == facsimile.url) {
             Some(at) => at,
             None => {
@@ -52,11 +57,7 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, blobs: &Blobs, sources: &[(u32, &Ima
                 files.len() - 1
             }
         };
-        let group = &mut files[at].2;
-        match group.iter_mut().find(|w| w.hash == hash) {
-            Some(same) => same.keys.push(key),
-            None => group.push(Wanted { hash, index: index as usize, keys: vec![key] }),
-        }
+        files[at].2.push(Wanted { hash, index: index as usize, keys: vec![key] });
     }
     for (url, first, group) in files {
         let at = &first.dom_path;

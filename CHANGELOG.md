@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **One file under two URLs is one file.** Each facsimile draws its own page: the same bytes at a second address made two forms under one name, and the next file took that name too.
 - **A drawing as deep as Chromium builds one is read.** The reader takes 1200 levels of arrays and objects, and a deeper list is refused as too deep rather than as not JSON. `forme` reads and writes on a thread of 64 MiB.
 - **Half a surrogate pair in any text prints as U+FFFD.** A plain string and an object's key, an element's `id` and the `Headers` that name it among them, read each half as U+FFFD, as a run's text is written, where the list was refused. A member that takes a fixed word still refuses it.
 - **A list that cannot be written is refused by name.** Segment arrays of unequal or no length, glyph arrays that do not agree, a segment whose first glyph is out of order, a face with no units per em, a form that is not held or is drawn inside itself, a raster nested in a drawing that is not held, and a facsimile with no file are refused in the sentences `validateList` writes, where the writer stopped without a cause.

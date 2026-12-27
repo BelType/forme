@@ -953,3 +953,57 @@ fn a_deep_drawing_is_read_and_a_deeper_one_is_refused_as_too_deep() {
         assert_eq!(list::parse(&nested(1300)).unwrap_err().message, "forme: the display list nests deeper than 1200 levels; a drawing's groups stand too deep inside one another, and it must be flattened");
     }).unwrap().join().unwrap();
 }
+
+/// A one-page PDF whose content stream has the dictionary entries `entries` over the bytes `data`.
+fn one_page(entries: &str, data: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = vec![];
+    let stream = [format!("<< /Length {} {entries} >>\nstream\n", data.len()).as_bytes(), data, b"\nendstream"].concat();
+    for (n, object) in [&b"<< /Type /Catalog /Pages 2 0 R >>"[..], b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>", b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>", &stream].into_iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend([format!("{} 0 obj\n", n + 1).as_bytes(), object, b"\nendobj\n"].concat());
+    }
+    let xref = pdf.len();
+    pdf.extend(b"xref\n0 5\n0000000000 65535 f \n");
+    for at in offsets {
+        pdf.extend(format!("{at:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend(format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+/// The `facsimile` list with a source and a painted image for each of `files`, each a URL and its bytes.
+fn facsimiles(files: &[(&str, &[u8])]) -> (DisplayList, list::Blobs) {
+    let (mut list, mut blobs) = list_of("facsimile");
+    let image = list.pages[0].items.iter().find(|i| matches!(i, Item::Image(_))).unwrap().clone();
+    let source = list.resources.images[&0].clone();
+    for (n, (url, bytes)) in files.iter().enumerate() {
+        let (n, key) = (n as u32 + 1, forme_hex(bytes));
+        let mut source = source.clone();
+        source.blob = Some(key.clone());
+        source.facsimile = Some(list::FacsimileRef { url: url.to_string(), page: list::Num(1.0) });
+        list.resources.images.insert(n, source);
+        blobs.insert(key, bytes.to_vec());
+        let Item::Image(mut image) = image.clone() else { unreachable!() };
+        image.source = list::Num(f64::from(n));
+        list.pages[0].items.push(Item::Image(image));
+    }
+    (list, blobs)
+}
+
+#[test]
+fn one_file_under_two_urls_is_one_form_and_the_next_file_another() {
+    let red = one_page("", b"1 0 0 rg 0 0 100 100 re f");
+    let blue = one_page("", b"0 0 1 rg 0 0 100 100 re f");
+    let (list, blobs) = facsimiles(&[("https://a.test/red.pdf", &red), ("https://b.test/red.pdf", &red), ("https://c.test/blue.pdf", &blue)]);
+    let written = write(&list, &blobs).unwrap();
+    let name = |source: u32| written.records.images.iter().find(|u| u.source == source).unwrap().name.clone();
+    assert_eq!(name(1), name(2), "the same bytes, one form");
+    assert_ne!(name(1), name(3), "another file, another form");
+    let pdf = hayro_syntax::Pdf::new(written.bytes.clone()).unwrap();
+    for (source, colour) in [(1, "1 0 0 rg"), (2, "1 0 0 rg"), (3, "0 0 1 rg")] {
+        use hayro_syntax::object::{Dict, Stream};
+        let form: Stream = pdf.pages()[0].raw().get::<Dict>(b"Resources").and_then(|r| r.get::<Dict>(b"XObject")).and_then(|x| x.get::<Stream>(name(source).as_bytes())).unwrap();
+        assert!(String::from_utf8_lossy(&form.decoded().unwrap()).contains(colour), "source {source} draws its own page");
+    }
+}
