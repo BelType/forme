@@ -1,6 +1,6 @@
 [package]
 name = "forme"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 description = "A PDF 2.0 writer that reads Caster's display list, and nothing else."
