@@ -955,11 +955,12 @@ fn a_deep_drawing_is_read_and_a_deeper_one_is_refused_as_too_deep() {
 }
 
 /// A one-page PDF whose content stream has the dictionary entries `entries` over the bytes `data`.
-fn one_page(entries: &str, data: &[u8]) -> Vec<u8> {
+fn one_page(entries: &str, data: &[u8], resources: &str) -> Vec<u8> {
+    let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << {resources} >> >>");
     let mut pdf = b"%PDF-1.7\n".to_vec();
     let mut offsets = vec![];
     let stream = [format!("<< /Length {} {entries} >>\nstream\n", data.len()).as_bytes(), data, b"\nendstream"].concat();
-    for (n, object) in [&b"<< /Type /Catalog /Pages 2 0 R >>"[..], b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>", b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>", &stream].into_iter().enumerate() {
+    for (n, object) in [&b"<< /Type /Catalog /Pages 2 0 R >>"[..], b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>", page.as_bytes(), &stream].into_iter().enumerate() {
         offsets.push(pdf.len());
         pdf.extend([format!("{} 0 obj\n", n + 1).as_bytes(), object, b"\nendobj\n"].concat());
     }
@@ -993,8 +994,8 @@ fn facsimiles(files: &[(&str, &[u8])]) -> (DisplayList, list::Blobs) {
 
 #[test]
 fn one_file_under_two_urls_is_one_form_and_the_next_file_another() {
-    let red = one_page("", b"1 0 0 rg 0 0 100 100 re f");
-    let blue = one_page("", b"0 0 1 rg 0 0 100 100 re f");
+    let red = one_page("", b"1 0 0 rg 0 0 100 100 re f", "");
+    let blue = one_page("", b"0 0 1 rg 0 0 100 100 re f", "");
     let (list, blobs) = facsimiles(&[("https://a.test/red.pdf", &red), ("https://b.test/red.pdf", &red), ("https://c.test/blue.pdf", &blue)]);
     let written = write(&list, &blobs).unwrap();
     let name = |source: u32| written.records.images.iter().find(|u| u.source == source).unwrap().name.clone();
@@ -1011,8 +1012,18 @@ fn one_file_under_two_urls_is_one_form_and_the_next_file_another() {
 #[test]
 fn a_facsimile_page_whose_content_cannot_be_decoded_is_refused() {
     for entries in ["/Filter /ASCII85Decode", "/Filter /Bogus", "/Filter [/FlateDecode /Bogus]"] {
-        let broken = one_page(entries, b"garbage");
+        let broken = one_page(entries, b"garbage", "");
         let (list, blobs) = facsimiles(&[("https://a.test/broken.pdf", &broken)]);
         assert_eq!(write(&list, &blobs).unwrap_err().message, "caster: the facsimile at object[0] names https://a.test/broken.pdf, whose page 1 carries content that cannot be decoded; save the file again", "{entries}");
     }
+}
+
+/// A copied page is not a graft: it still leaves `/Ref` and `/AF` behind.
+#[test]
+fn a_facsimile_drops_ref_and_af() {
+    let source = one_page("", b"0 g", "/Properties << /P0 << /Kept true /Ref [1 0 R] /AF [1 0 R] >> >>");
+    let (list, blobs) = facsimiles(&[("https://a.test/tagged.pdf", &source)]);
+    let text = String::from_utf8_lossy(&write(&list, &blobs).unwrap().bytes).into_owned();
+    let properties = text.split("/P0 <<").nth(1).and_then(|rest| rest.split(">>").next()).expect("the copied properties");
+    assert!(properties.contains("/Kept") && !properties.contains("/Ref") && !properties.contains("/AF"), "{properties}");
 }

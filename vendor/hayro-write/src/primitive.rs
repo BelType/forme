@@ -114,10 +114,11 @@ fn write_dict(
     ctx: &mut ExtractionContext<'_>,
     is_stream: bool,
 ) {
-    write_dict_except(hayro_dict, pdf_dict, ctx, if is_stream { &[LENGTH] } else { &[] });
+    // forme: a stream's `/Ref` is a reference XObject's and not a structure element's, so a graft drops it too.
+    write_dict_except(hayro_dict, pdf_dict, ctx, if is_stream { &[LENGTH, REF] } else { &[] });
 }
 
-/// forme: `write_dict` with the keys `skip` left out, and, under a graft, `/StructParent(s)` moved rather than dropped, a widget given a `/Contents` from its `/TU` and a field a `/TU` from its widget's `/Contents`, a signed signature field unsigned, and a top-level field the form's `/DA` and `/Q`.
+/// forme: `write_dict` with the keys `skip` left out, and, under a graft, `/StructParent(s)` moved rather than dropped, `/Ref` and `/AF` kept, a widget given a `/Contents` from its `/TU` and a field a `/TU` from its widget's `/Contents`, a signed signature field unsigned, and a top-level field the form's `/DA` and `/Q`.
 pub(crate) fn write_dict_except(
     hayro_dict: &dict::Dict<'_>,
     pdf_dict: &mut Dict<'_>,
@@ -163,7 +164,9 @@ pub(crate) fn write_dict_except(
             continue;
         }
 
-        if !IGNORE_KEYS.contains(name.deref()) {
+        // A graft keeps what ties its tree together: an element's `/Ref` and an object's associated files.
+        let kept = graft.is_some() && (name.deref() == REF || name.deref() == AF);
+        if kept || !IGNORE_KEYS.contains(name.deref()) {
             val.write_direct(pdf_dict.insert(pdf_writer::Name(name.deref())), ctx);
         }
     }

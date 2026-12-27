@@ -167,11 +167,11 @@ fn the_form_is_grafted_after_the_body_with_its_pages_tree_and_live_fields() {
     assert_eq!(text(&last, b"Title").as_deref(), Some("Modulo di prova"));
 }
 
-/// The grafted form held to qpdf and to veraPDF's PDF/UA-2. A release runs it (`cargo test -- --include-ignored`); where a tool is not on the path it fails and names it.
+/// The grafted form, and the one with a `/Ref` and an `/AF`, held to qpdf and to veraPDF's PDF/UA-2. A release runs it (`cargo test -- --include-ignored`); where a tool is not on the path it fails and names it.
 #[test]
 #[ignore = "needs qpdf and verapdf"]
 fn the_grafted_file_passes_qpdf_and_verapdf() {
-    for name in ["form.pdf"] {
+    for name in ["form.pdf", "refs.pdf"] {
         let (list, blobs) = with_form(name);
         let out = std::env::temp_dir().join(format!("forme-appended-{name}"));
         std::fs::write(&out, forme::write(&list, &blobs).unwrap().bytes).unwrap();
@@ -181,4 +181,21 @@ fn the_grafted_file_passes_qpdf_and_verapdf() {
         let report = String::from_utf8_lossy(&o.stdout);
         assert!(report.starts_with("PASS"), "veraPDF ua2, {name}: {report}");
     }
+}
+
+#[test]
+fn a_graft_keeps_an_elements_ref_and_its_associated_file() {
+    use hayro_syntax::object::{Array, Dict, Name, String as PdfString};
+    let (list, blobs) = with_form("refs.pdf");
+    let pdf = hayro_syntax::Pdf::new(forme::write(&list, &blobs).unwrap().bytes).unwrap();
+    let catalog: Dict = pdf.xref().get(pdf.xref().root_id()).unwrap();
+    let document = catalog.get::<Dict>(b"StructTreeRoot").unwrap().get::<Array>(b"K").unwrap().iter::<Dict>().next().unwrap();
+    let fragment = document.get::<Array>(b"K").unwrap().iter::<Dict>().last().unwrap();
+    let kids: Vec<Dict> = fragment.get::<Array>(b"K").unwrap().iter::<Dict>().collect();
+    let (heading, paragraph) = (&kids[0], &kids[1]);
+    assert_eq!(heading.get::<Name>(b"S").as_deref().map(|s| &s[..]), Some(&b"H1"[..]));
+    let referred = paragraph.get::<Array>(b"Ref").expect("the P's /Ref").iter::<Dict>().next().unwrap();
+    assert_eq!(referred.obj_id(), heading.obj_id(), "the /Ref is the heading");
+    let file = heading.get::<Array>(b"AF").expect("the H1's /AF").iter::<Dict>().next().unwrap();
+    assert_eq!(file.get::<PdfString>(b"Desc").unwrap().as_bytes(), b"The heading as MathML");
 }

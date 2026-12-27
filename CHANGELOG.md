@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **An appended document keeps its elements' `/Ref` and its associated files**: the links from a contents entry to its heading, and the files attached to its formulas. A copied facsimile page still leaves both behind.
 - **A release proves the grafted file.** The qpdf and veraPDF checks are a test of their own, ignored in a plain run and failing by name where a tool is missing, where they passed in silence.
 - **A facsimile page whose content cannot be decoded is refused by name**, where the content was left out.
 - **One file under two URLs is one file.** Each facsimile draws its own page: the same bytes at a second address made two forms under one name, and the next file took that name too.
