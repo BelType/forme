@@ -74,15 +74,27 @@ fn the_validator_refuses_a_list_whose_appended_documents_it_could_not_graft_in_t
     refused(1, &|v| v["info"]["archival"] = json!("pdfa4"), "caster: the display list appends https://example.test/form-0.pdf, another PDF, which Caster copies as it is and does not read, so it cannot stand behind it under PDF/A-4; print without `a-4` in `standard`");
 }
 
-/// `paper` with Caster's `form.pdf` appended, its fragment's bookmark after the headings, as Caster's builder makes them.
-fn with_form() -> (list::DisplayList, Blobs) {
+/// The files of `sources` appended to `paper`, in their order.
+fn with_sources(sources: &[Vec<u8>]) -> (Value, Blobs) {
     use sha2::{Digest, Sha256};
-    let (mut v, mut blobs) = appended(1);
-    let form = std::fs::read(lists().join("../appended/form.pdf")).unwrap();
-    let hash: String = Sha256::digest(&form).iter().map(|b| format!("{b:02x}")).collect();
-    blobs.remove(&"0".repeat(64));
-    blobs.insert(hash.clone(), form);
-    v["resources"]["appended"][0]["blob"] = json!(hash);
+    let (mut v, mut blobs) = appended(sources.len());
+    for (n, source) in sources.iter().enumerate() {
+        let hash: String = Sha256::digest(source).iter().map(|b| format!("{b:02x}")).collect();
+        blobs.remove(&n.to_string().repeat(64));
+        blobs.insert(hash.clone(), source.clone());
+        v["resources"]["appended"][n]["blob"] = json!(hash);
+    }
+    (v, blobs)
+}
+
+/// A file of Caster's `fixtures/appended`.
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(lists().join("../appended").join(name)).unwrap()
+}
+
+/// `paper` with a form of Caster's appended, its fragment's bookmark after the headings, as Caster's builder makes them.
+fn with_form(name: &str) -> (list::DisplayList, Blobs) {
+    let (mut v, blobs) = with_sources(&[fixture(name)]);
     let element = v["structure"]["elements"].as_array().unwrap().len() - 1;
     let page = v["pages"].as_array().unwrap().len();
     v["outline"].as_array_mut().unwrap().push(json!({ "element": element, "title": "Modulo di prova", "level": 1, "page": page, "topPt": 595 }));
@@ -92,11 +104,9 @@ fn with_form() -> (list::DisplayList, Blobs) {
 #[test]
 fn the_form_is_grafted_after_the_body_with_its_pages_tree_and_live_fields() {
     use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
-    let (list, blobs) = with_form();
+    let (list, blobs) = with_form("form.pdf");
     let written = forme::write(&list, &blobs).unwrap();
     assert_eq!(forme::write(&list, &blobs).unwrap().bytes, written.bytes, "the same list, the same bytes");
-    let out = std::env::temp_dir().join("forme-appended.pdf");
-    std::fs::write(&out, &written.bytes).unwrap();
     let pdf = hayro_syntax::Pdf::new(written.bytes.clone()).unwrap();
     let body = list.pages.len();
     assert_eq!(pdf.pages().len(), body + 1);
@@ -155,13 +165,20 @@ fn the_form_is_grafted_after_the_body_with_its_pages_tree_and_live_fields() {
     // The bookmark, after the headings, opens the form at its top.
     let last = catalog.get::<Dict>(b"Outlines").unwrap().get::<Dict>(b"Last").unwrap();
     assert_eq!(text(&last, b"Title").as_deref(), Some("Modulo di prova"));
+}
 
-    // qpdf and veraPDF, where they are on the path.
-    if let Ok(o) = std::process::Command::new("qpdf").arg("--check").arg(&out).output() {
-        assert!(o.status.success(), "qpdf: {}", String::from_utf8_lossy(&o.stdout));
-    }
-    if let Ok(o) = std::process::Command::new("verapdf").args(["--flavour", "ua2", "--format", "text"]).arg(&out).output() {
+/// The grafted form held to qpdf and to veraPDF's PDF/UA-2. A release runs it (`cargo test -- --include-ignored`); where a tool is not on the path it fails and names it.
+#[test]
+#[ignore = "needs qpdf and verapdf"]
+fn the_grafted_file_passes_qpdf_and_verapdf() {
+    for name in ["form.pdf"] {
+        let (list, blobs) = with_form(name);
+        let out = std::env::temp_dir().join(format!("forme-appended-{name}"));
+        std::fs::write(&out, forme::write(&list, &blobs).unwrap().bytes).unwrap();
+        let o = std::process::Command::new("qpdf").arg("--check").arg(&out).output().expect("qpdf could not be run; it must be on the path");
+        assert!(o.status.success(), "qpdf, {name}: {}", String::from_utf8_lossy(&o.stdout));
+        let o = std::process::Command::new("verapdf").args(["--flavour", "ua2", "--format", "text"]).arg(&out).output().expect("verapdf could not be run; it must be on the path");
         let report = String::from_utf8_lossy(&o.stdout);
-        assert!(report.starts_with("PASS"), "veraPDF ua2: {report}");
+        assert!(report.starts_with("PASS"), "veraPDF ua2, {name}: {report}");
     }
 }

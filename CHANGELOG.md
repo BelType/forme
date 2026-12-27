@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A release proves the grafted file.** The qpdf and veraPDF checks are a test of their own, ignored in a plain run and failing by name where a tool is missing, where they passed in silence.
 - **A facsimile page whose content cannot be decoded is refused by name**, where the content was left out.
 - **One file under two URLs is one file.** Each facsimile draws its own page: the same bytes at a second address made two forms under one name, and the next file took that name too.
 - **A drawing as deep as Chromium builds one is read.** The reader takes 1200 levels of arrays and objects, and a deeper list is refused as too deep rather than as not JSON. `forme` reads and writes on a thread of 64 MiB.
