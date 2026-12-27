@@ -128,3 +128,85 @@ fn a_picture_is_cut_by_its_clips_before_its_own_clip() {
     let content = String::from_utf8(pdf.pages()[0].page_stream().unwrap().to_vec()).unwrap();
     assert!(content.contains("q\n20 100 m\n120 100 l\n120 120 l\nh\nW\nn\n1 2 m\n3 4 l\nh\nW\nn\n100 0 0 50 20 100 cm\n"), "{content}");
 }
+
+#[test]
+fn a_faded_pair_is_a_transparency_group_whose_content_the_tree_names_in_its_stream() {
+    let v = faded();
+    let pdf = written(&v, &blobs_of(&v));
+    let page = pdf.pages().iter().next().unwrap().raw().clone();
+    let resources = page.get::<Dict>(b"Resources").unwrap();
+    let content = String::from_utf8(pdf.pages()[0].page_stream().unwrap().to_vec()).unwrap();
+    // Forms are numbered as they close: the inner pair, the outer, the inked one. Each is painted outside marked content.
+    let (outer, inked) = (form(&resources, "Fm1"), form(&resources, "Fm2"));
+    assert!(content.contains("EMC\nq\n/GT1 gs\n/Fm1 Do\nQ\nq\n/GT2 gs\n/Fm2 Do\nQ\n"), "{content}");
+    let inner = form(&outer.dict().get::<Dict>(b"Resources").unwrap(), "Fm0");
+    let ca = |resources: &Dict, state: &[u8]| resources.get::<Dict>(b"ExtGState").unwrap().get::<Dict>(state).unwrap().get::<f32>(b"ca").unwrap();
+    assert_eq!((ca(&resources, b"GT1"), ca(&resources, b"GT2"), ca(&outer.dict().get::<Dict>(b"Resources").unwrap(), b"GT0")), (0.5, 0.0, 0.25));
+    for (stream, key, mcids, space) in [(&inner, 2, "/MCID 3", true), (&outer, 3, "/MCID 1", true), (&inked, 4, "/MCID 4", false)] {
+        let dict = stream.dict();
+        assert_eq!(dict.get::<i32>(b"StructParents"), Some(key));
+        let group = dict.get::<Dict>(b"Group").unwrap();
+        assert_eq!(group.get::<Name>(b"S").as_deref(), Some(&b"Transparency"[..]));
+        assert_eq!(group.get::<Object>(b"CS").is_some(), space, "the group of an ink takes the page's space");
+        assert!(text(stream).contains(mcids), "{}", text(stream));
+        let own = dict.get::<Dict>(b"Resources").unwrap();
+        assert!(own.get::<Dict>(b"Font").is_some() && own.get::<Dict>(b"ColorSpace").is_some());
+    }
+    // The outer form holds the rectangle and the picture under its clip, and paints the inner one.
+    let outer_text = text(&outer);
+    assert!(outer_text.contains("10 10 50 50 re") && outer_text.contains("q\n20 100 m\n120 100 l\n120 120 l\nh\nW\nn\n") && outer_text.contains("/Fm0 Do"), "{outer_text}");
+    assert!(text(&inked).contains("0 1 1 0 k"));
+
+    let parents = parents(&pdf);
+    assert_eq!(parents.iter().map(|(key, _)| *key).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+    assert_eq!(nulls(&parents[0].1), [false, true, true, true, true, false]);
+    assert_eq!(nulls(&parents[2].1), [true, true, true, false]);
+    assert_eq!(nulls(&parents[3].1), [true, false, false]);
+    assert_eq!(nulls(&parents[4].1), [true, true, true, true, false]);
+    assert_eq!(tree(&pdf).get::<i32>(b"ParentTreeNextKey"), Some(5));
+
+    let kids: Vec<Dict> = tree(&pdf).get::<Array>(b"K").unwrap().iter::<Dict>().next().unwrap().get::<Array>(b"K").unwrap().iter::<Dict>().collect();
+    assert_eq!(kids[0].get::<Array>(b"K").unwrap().iter::<i32>().next(), Some(0), "content on the page stays a bare MCID");
+    for (element, mcid, stream) in [(1, 1, &outer), (2, 2, &outer), (3, 3, &inner), (4, 4, &inked)] {
+        let mcr = kids[element].get::<Array>(b"K").unwrap().iter::<Dict>().next().unwrap();
+        assert_eq!(mcr.get::<i32>(b"MCID"), Some(mcid));
+        assert_eq!(mcr.get_ref(b"Stm").map(Into::into), Some(stream.obj_id()));
+    }
+}
+
+#[test]
+fn a_pair_that_is_not_closed_closes_nothing_or_stands_inside_a_tag_is_refused() {
+    let refused = |change: &dyn Fn(&mut Vec<Value>), message: &str| {
+        let mut v = faded();
+        let blobs = blobs_of(&v);
+        change(v["pages"][0]["items"].as_array_mut().unwrap());
+        assert_eq!(write(&list::parse(&v.to_string()).unwrap(), &blobs).unwrap_err().message, message);
+    };
+    let fade = json!({ "kind": "fade", "start": { "opacity": 0.5, "path": "div[0]" } });
+    let end = json!({ "kind": "fade", "end": true });
+    refused(&|items| items.insert(0, fade.clone()), "caster: the fade opened at item 0 of page 1 is never closed");
+    refused(&|items| items.insert(0, end.clone()), "caster: the fade end at item 0 of page 1 closes nothing");
+    refused(&|items| items.insert(1, fade.clone()), "caster: the fade at item 1 of page 1 stands inside the marked content opened at item 0; a fade stands outside every tag pair");
+    refused(&|items| items[3]["start"]["opacity"] = json!(1), "caster: the fade at item 3 of page 1 has opacity 1; a fade's opacity is a number from 0 up to but not including 1");
+}
+
+#[test]
+fn a_faded_form_and_an_appended_document_share_no_parent_tree_key() {
+    use sha2::{Digest, Sha256};
+    let mut v = faded();
+    let mut blobs = blobs_of(&v);
+    let source = std::fs::read(lists().join("../appended/form.pdf")).unwrap();
+    let hash: String = Sha256::digest(&source).iter().map(|b| format!("{b:02x}")).collect();
+    blobs.insert(hash.clone(), source);
+    v["resources"]["appended"] = json!([{ "blob": hash, "url": "https://example.test/form.pdf", "pages": 1 }]);
+    let elements = v["structure"]["elements"].as_array_mut().unwrap();
+    elements.push(json!({ "type": "DocumentFragment", "path": "Document/DocumentFragment[0]", "children": [], "appended": 0 }));
+    let index = elements.len() - 1;
+    elements[0]["children"].as_array_mut().unwrap().push(json!(index));
+    v["outline"] = json!([{ "element": index, "title": "A form", "level": 1, "page": 1, "topPt": 595 }]);
+    v["info"]["pageCount"] = json!(2);
+    let pdf = written(&v, &blobs);
+    let keys: Vec<i32> = parents(&pdf).iter().map(|(key, _)| *key).collect();
+    assert!(keys.len() > 5 && keys.windows(2).all(|w| w[0] < w[1]), "{keys:?}");
+    assert!(tree(&pdf).get::<i32>(b"ParentTreeNextKey").unwrap() > *keys.last().unwrap());
+}

@@ -437,6 +437,13 @@ impl<'a> Vectors<'a> {
         c.op(&[Operand::Name(&name)], "gs");
     }
 
+    /// The name and object of a faded pair's group, whose stream is written once the colour objects are.
+    pub fn fade_form(&mut self) -> (String, Ref) {
+        let name = format!("Fm{}", self.forms);
+        self.forms += 1;
+        (name, self.next.bump())
+    }
+
     /// A paint's constant fill alpha (*transparent text is invisible text*, Caster's DESIGN.md S110): the shared `/ExtGState` for that `/ca`, named in the page's scope, and its name; a text run's or a rectangle's, which the oracle asks of the same builder as the vector items, so its `GT<n>` and the counts are the oracle's.
     pub fn alpha_state(&mut self, ca: f64, scope: &mut Scope) -> String {
         let (name, id, _) = self.state(Some(ca), None, None, None);

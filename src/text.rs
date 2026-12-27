@@ -5,6 +5,7 @@
 //! - **A vector item** is [`crate::vectors`]'s, painted as an artifact when it sits in an artifact's marked content, its names recorded into the page's scope.
 //! - **A run's alpha** (*transparent text is invisible text*, Caster's DESIGN.md S110): at 0 the run is written in text render mode 3, `3 Tr` before its `Tf` and `0 Tr` after its last `TJ`, its glyphs, ToUnicode, marked content and structure a visible run's; between 0 and 1 it is set under the shared `/ExtGState` for that `/ca` and put back under the one for `/ca 1`, after the overprint state is set and before it is put back. A rectangle's alpha is set after its overprint state, inside the `q … Q` that puts it back.
 //! - **A run is `Tf`, `rg`, `Tc`, `Tm` and one `TJ`**: each segment's glyphs as one hex string of CIDs, a space glyph where DOM whitespace separated two segments, and between them the number that moves the pen to where the browser put the next. The pen is tracked in the renderer's terms, the `/W` entry plus `Tc` per glyph, and every glyph whose shaped advance differs from its `/W` entry by more than [`KERN_EPSILON`] thousandths carries the difference as its own adjustment.
+//! - **A faded pair** (`fade`) takes its operators into a stream of its own, a transparency group over the page's box, painted `q /GTn gs /Fmn Do Q` outside marked content. MCIDs go on counting through the page, whatever stream they stand in.
 //! - **An image** is `imageOperators`: `q`, its `clips` as a line's, its clip at the list's numbers with `W n`, the `cm` that puts the unit square on the painted rectangle, `/Im<n> Do`, `Q`; the page names each XObject it paints, and the use is recorded. A facsimile's form is drawn in its own units, so its `cm` is scaled down to the unit square first (`formSize`).
 //! - **`/ActualText`**: an occurrence of a glyph that stands for other text than the ToUnicode map gives it is wrapped in `/Span <</ActualText <FEFF…> >> BDC … EMC`, the array closed before it and opened after.
 //! - **The arithmetic is the oracle's**, operation for operation in its order, on doubles, rounded by [`round3`]; Rust neither reorders nor fuses floating-point operations, so the pen is the oracle's to the bit.
@@ -16,7 +17,7 @@ use crate::colour::{Colour, PaintOps};
 use crate::content::{Content, Operand, round3};
 use crate::fonts::{Embedded, segments};
 use crate::images::{ImageUse, Images};
-use crate::list::{ArtifactType, ClipPath, DisplayList, ImageItem, Item, Matrix, Num, PathSegment, RectItem, TagStart, TextItem};
+use crate::list::{ArtifactType, Blobs, ClipPath, DisplayList, ImageItem, Item, Matrix, Num, PathSegment, RectItem, TagStart, TextItem};
 use crate::vectors::{Node, Scope, Vectors, clip_operators};
 
 /// The largest gap, in thousandths of an em, between the shaped advance and the `/W` entry that is rounding rather than a kern, the oracle's `KERN_EPSILON`.
@@ -51,13 +52,37 @@ pub struct PageContent {
     pub scope: Scope,
 }
 
+/// One faded pair's group, its stream not yet written.
+pub struct Fade {
+    pub id: Ref,
+    pub page: usize,
+    /// The MCIDs that stand in this stream.
+    pub mcids: Vec<usize>,
+    /// Its key in the ParentTree, when it holds any.
+    pub key: Option<i32>,
+    pub content: PageContent,
+    /// The group's `/CS`: the sRGB profile or `/DeviceRGB`; absent where the pair holds a CMYK or spot ink.
+    pub space: Option<Option<Ref>>,
+}
+
+/// What a stream has gathered while a pair opened inside it is written.
+struct Outer {
+    c: Content,
+    xobjects: Vec<(String, Ref)>,
+    scope: Scope,
+    own: Vec<usize>,
+    cmyk: bool,
+    opacity: f64,
+}
+
 /// The page loop over every page: each page's stream, and the records.
 ///
 /// # Errors
 /// A colour-cluster item, which forme refuses by name (the plan's rulings); a content start naming no element, in the oracle's sentence.
-pub fn pages(list: &DisplayList, fonts: &[Embedded], images: &Images, mut colour: Option<&mut Colour>, vectors: &mut Vectors) -> Result<(Vec<PageContent>, Counts), Refusal> {
+pub fn pages(list: &DisplayList, blobs: &Blobs, fonts: &[Embedded], images: &Images, mut colour: Option<&mut Colour>, vectors: &mut Vectors) -> Result<(Vec<PageContent>, Vec<Fade>, Counts), Refusal> {
     let mut counts = Counts::default();
     let mut out = Vec::new();
+    let mut fades: Vec<Fade> = Vec::new();
     for (p, page) in list.pages.iter().enumerate() {
         let mut c = Content::new();
         let mut mcids = Vec::new();
@@ -67,12 +92,34 @@ pub fn pages(list: &DisplayList, fonts: &[Embedded], images: &Images, mut colour
         let mut open_index = f64::NAN;
         // Whether the item being written sits in an artifact's marked content, for the paint record.
         let mut artifact = false;
+        // The open pairs, and of the stream being written: its MCIDs and whether it has an ink.
+        let mut outer: Vec<Outer> = Vec::new();
+        let mut own: Vec<usize> = Vec::new();
+        let mut cmyk = false;
         for (at, item) in page.items.iter().enumerate() {
             // Only text-object operators may sit inside `BT … ET` (ISO 32000-2, 9.4), so every item that paints anything but text closes the open line, as a line end does, and the next run opens a new one as a fresh line would.
             if !matches!(item, Item::TagStart(_) | Item::TagEnd(_) | Item::Text(_) | Item::Link(_)) {
                 close_line(&mut c, &mut open);
             }
+            if !outer.is_empty() {
+                cmyk = cmyk || crate::validate::item_cmyk(list, blobs, item)?;
+            }
             match item {
+                Item::FadeStart(fade) => {
+                    outer.push(Outer { c: std::mem::replace(&mut c, Content::new()), xobjects: std::mem::take(&mut xobjects), scope: std::mem::take(&mut scope), own: std::mem::take(&mut own), cmyk, opacity: fade.start.opacity.0 });
+                    cmyk = false;
+                }
+                Item::FadeEnd(_) => {
+                    let o = outer.pop().ok_or_else(|| Refusal::at(format!("caster: the fade end at item {at} of page {} closes nothing", p + 1), p, at))?;
+                    let (name, id) = vectors.fade_form();
+                    let space = (!cmyk).then(|| vectors.blending_space());
+                    let content = PageContent { bytes: std::mem::replace(&mut c, o.c).finish(), xobjects: std::mem::replace(&mut xobjects, o.xobjects), scope: std::mem::replace(&mut scope, o.scope) };
+                    fades.push(Fade { id, page: p, mcids: std::mem::replace(&mut own, o.own), key: None, content, space });
+                    cmyk = cmyk || o.cmyk;
+                    let state = vectors.alpha_state(o.opacity, &mut scope);
+                    c.op(&[], "q").op(&[Operand::Name(&state)], "gs").op(&[Operand::Name(&name)], "Do").op(&[], "Q");
+                    xobjects.push((name, id));
+                }
                 Item::TagEnd(_) => {
                     close_line(&mut c, &mut open);
                     c.op(&[], "EMC");
@@ -96,6 +143,7 @@ pub fn pages(list: &DisplayList, fonts: &[Embedded], images: &Images, mut colour
                         let elements = &list.structure.elements;
                         let element = start.element.index().and_then(|i| elements.get(i)).ok_or_else(|| Refusal::new(format!("caster: the marked content at item {at} of page {} names structure element {}, and the list's tree has {}", p + 1, crate::content::js_string(start.element.0), elements.len())))?;
                         let props = format!("<</MCID {}>>", mcids.len());
+                        own.push(mcids.len());
                         mcids.push(at);
                         c.op(&[Operand::Name(&element.element_type), Operand::Raw(&props)], "BDC");
                         artifact = false;
@@ -160,7 +208,12 @@ pub fn pages(list: &DisplayList, fonts: &[Embedded], images: &Images, mut colour
         counts.mcids.push(mcids);
         out.push(PageContent { bytes: c.finish(), xobjects, scope });
     }
-    Ok((out, counts))
+    // The keys of the forms that hold content come after the pages' and the links'.
+    let links = list.pages.iter().flat_map(|p| &p.items).filter(|i| matches!(i, Item::Link(_))).count();
+    for (key, fade) in fades.iter_mut().filter(|f| !f.mcids.is_empty()).enumerate() {
+        fade.key = Some((list.pages.len() + links + key) as i32);
+    }
+    Ok((out, fades, counts))
 }
 
 /// The resource names a page gives its fonts: `F0`, `F1`, … in the order of `resources.fonts`, with their objects.

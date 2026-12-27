@@ -62,10 +62,10 @@ pub struct Form {
 ///
 /// # Errors
 /// A source that is encrypted or cannot be read as a PDF, or whose root element marks content of its own.
-pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, blobs: &Blobs, pages_id: Ref) -> Result<(Vec<Grafted>, Form), Refusal> {
+pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, blobs: &Blobs, pages_id: Ref, forms: usize) -> Result<(Vec<Grafted>, Form), Refusal> {
     let sources = list.resources.appended.as_deref().unwrap_or_default();
     let links = list.pages.iter().flat_map(|p| &p.items).filter(|i| matches!(i, Item::Link(_))).count();
-    let mut offset = (list.pages.len() + links) as i32;
+    let mut offset = (list.pages.len() + links + forms) as i32;
     let mut grafted = Vec::new();
     let mut form = Form::default();
     for (n, source) in sources.iter().enumerate() {

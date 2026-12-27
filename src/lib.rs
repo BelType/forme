@@ -128,16 +128,28 @@ pub fn write_trusting(list: &DisplayList, blobs: &Blobs, verified: &dyn Fn(&str)
     let images = images::write(&mut pdf, &mut next, list, blobs)?;
     let font_names = text::font_names(&embedded);
     let mut vectors = vectors::Vectors::new(&mut pdf, &mut next, list, &images);
-    let (contents, counts) = text::pages(list, &embedded, &images, colour.as_mut(), &mut vectors)?;
+    let (contents, fades, counts) = text::pages(list, blobs, &embedded, &images, colour.as_mut(), &mut vectors)?;
     // A page holding a blend no group isolates is the blend's group, in the document's sRGB profile (Egildo's ruling 15a), as Chromium's page is an RGB stacking context.
-    let page_groups: Vec<Option<Ref>> = list.pages.iter().map(|page| if page.items.iter().any(|item| vectors::node_of(item).is_some_and(vectors::holds_open_blend)) { vectors.blending_space() } else { None }).collect();
+    let page_groups: Vec<Option<Ref>> = list.pages.iter().map(|page| {
+        // A blend inside a faded pair is isolated by the pair.
+        let mut depth = 0i32;
+        let open = page.items.iter().any(|item| {
+            depth += match item {
+                list::Item::FadeStart(_) => 1,
+                list::Item::FadeEnd(_) => -1,
+                _ => 0,
+            };
+            depth == 0 && vectors::node_of(item).is_some_and(vectors::holds_open_blend)
+        });
+        if open { vectors.blending_space() } else { None }
+    }).collect();
     let srgb = vectors.srgb;
     let (paint, vector_resources) = (format!("[{}]", vectors.paint.join(",")), vectors.counts());
 
     // The appended documents grafted after the body (`appended`): nothing is allocated for a list that appends none.
-    let (grafts, form) = appended::write(&mut pdf, &mut next, list, blobs, pages_id)?;
+    let (grafts, form) = appended::write(&mut pdf, &mut next, list, blobs, pages_id, fades.iter().filter(|f| f.key.is_some()).count())?;
     let page_refs: Vec<Ref> = page_ids.iter().map(|&(page, _)| page).chain(grafts.iter().flat_map(|g| g.pages.iter().copied())).collect();
-    let tree = tree::write(&mut pdf, &mut next, list, &page_refs, &counts.mcids, &grafts)?;
+    let tree = tree::write(&mut pdf, &mut next, list, &page_refs, &counts.mcids, &fades, &grafts)?;
     // The colour objects go on last, as the oracle's `finish`: a name is allocated on first use, so the set is known only once every page is written.
     let colour = colour.map(|k| k.finish(&mut pdf, &mut next, srgb));
 
@@ -210,55 +222,9 @@ pub fn write_trusting(list: &DisplayList, blobs: &Blobs, verified: &dyn Fn(&str)
         if let Some(bleed) = &page.boxes.bleed {
             writer.bleed_box(rect(bleed));
         }
-        // Every page names every instance, `F0`, `F1`, … in the order of `resources.fonts`, as the oracle's `setupPages` does.
-        let mut resources = writer.resources();
-        let mut fonts = resources.fonts();
-        for (name, id) in &font_names {
-            fonts.pair(Name(name.as_bytes()), *id);
-        }
-        fonts.finish();
-        // The image items' XObjects and the vector items' in one dictionary, as the oracle's `applyToPage` merges them.
-        let xobjects: Vec<_> = content.xobjects.iter().chain(content.scope.xobjects.iter().filter(|(n, _)| !content.xobjects.iter().any(|(m, _)| m == n))).collect();
-        if !xobjects.is_empty() {
-            let mut dict = resources.x_objects();
-            for (name, id) in xobjects {
-                dict.pair(Name(name.as_bytes()), *id);
-            }
-            dict.finish();
-        }
-        if !content.scope.shadings.is_empty() {
-            let mut dict = resources.shadings();
-            for (name, id) in &content.scope.shadings {
-                dict.pair(Name(name.as_bytes()), *id);
-            }
-            dict.finish();
-        }
-        if !content.scope.patterns.is_empty() {
-            let mut dict = resources.patterns();
-            for (name, id) in &content.scope.patterns {
-                dict.pair(Name(name.as_bytes()), *id);
-            }
-            dict.finish();
-        }
-        // `/DefaultRGB` on every page, and every separation and overprint state the document allocated, as the oracle's `ensurePageResources`.
-        if let Some((names, _, _)) = &colour {
-            let mut spaces = resources.color_spaces();
-            spaces.insert(Name(b"DefaultRGB")).array().item(Name(b"ICCBased")).item(names.srgb);
-            for (name, id) in &names.spaces {
-                spaces.pair(Name(name.as_bytes()), *id);
-            }
-            spaces.finish();
-        }
-        // One `/ExtGState` per page: the colour story's overprint states, every one on every page, and the vector items' `GT<n>` where the page uses them.
-        let colour_states = colour.as_ref().map_or(&[][..], |(names, _, _)| &names.states[..]);
-        if !colour_states.is_empty() || !content.scope.ext_g_states.is_empty() {
-            let mut states = resources.ext_g_states();
-            for (name, id) in colour_states.iter().chain(&content.scope.ext_g_states) {
-                states.pair(Name(name.as_bytes()), *id);
-            }
-            states.finish();
-        }
-        resources.finish();
+        // Every colour story's state stands on every page.
+        let states = colour.as_ref().map_or(&[][..], |(names, _, _)| &names.states[..]);
+        resources(writer.resources(), &font_names, content, colour.as_ref().map(|(names, _, _)| names), states.iter());
         writer.contents(content_id);
         // `/Tabs /S` on every page, as the oracle's `setupPages` sets it: tab order follows the structure tree. `/StructParents` is the page's key in the ParentTree.
         writer.pair(Name(b"Tabs"), Name(b"S"));
@@ -268,6 +234,34 @@ pub fn write_trusting(list: &DisplayList, blobs: &Blobs, verified: &dyn Fn(&str)
         }
         writer.finish();
         pdf.stream(content_id, &fonts::deflate(&content.bytes)).filter(pdf_writer::Filter::FlateDecode);
+    }
+
+    // The faded pairs' groups, written now that the colour objects are: the page's fonts and colour spaces, and only the states and XObjects each one's content names.
+    for fade in &fades {
+        let data = fonts::deflate(&fade.content.bytes);
+        let mut stream = pdf.stream(fade.id, &data);
+        stream.filter(pdf_writer::Filter::FlateDecode);
+        stream.pair(Name(b"Type"), Name(b"XObject")).pair(Name(b"Subtype"), Name(b"Form")).pair(Name(b"FormType"), 1);
+        stream.pair(Name(b"BBox"), rect(&list.pages[fade.page].boxes.media));
+        {
+            let mut group = stream.insert(Name(b"Group")).dict();
+            group.pair(Name(b"S"), Name(b"Transparency")).pair(Name(b"I"), true).pair(Name(b"K"), false);
+            match fade.space {
+                Some(Some(srgb)) => {
+                    group.insert(Name(b"CS")).array().item(Name(b"ICCBased")).item(srgb);
+                }
+                Some(None) => {
+                    group.pair(Name(b"CS"), Name(b"DeviceRGB"));
+                }
+                None => {}
+            }
+        }
+        if let Some(key) = fade.key {
+            stream.pair(Name(b"StructParents"), key);
+        }
+        let states = colour.as_ref().map_or(&[][..], |(names, _, _)| &names.states[..]);
+        let named = states.iter().filter(|(name, _)| fade.content.bytes.windows(name.len() + 5).any(|w| w == format!("/{name} gs").as_bytes()));
+        resources(stream.insert(Name(b"Resources")).start(), &font_names, &fade.content, colour.as_ref().map(|(names, _, _)| names), named);
     }
 
     // Under the PDF/A-4 claim the file carries no document information dictionary (PDF/A-4 6.1.3, veraPDF's 6.1.3-4): the title is the XMP's, and the identifier its object would have had stays a free entry. PDF/A-2 allows one the XMP matches, and the file keeps it (S111).
@@ -291,6 +285,57 @@ pub fn write_trusting(list: &DisplayList, blobs: &Blobs, verified: &dyn Fn(&str)
     let mut bytes = pdf.finish();
     bytes.push(b'\n');
     Ok(Written { bytes, records: Records { mcids: counts.mcids, pens: counts.pens, kern_adjustments: counts.kern_adjustments, actual_text_spans: counts.actual_text_spans, faces, images: counts.images, xobjects: images.xobjects.len(), paint, vector_resources, colour: colour.map(|(_, _, record)| record) } })
+}
+
+/// The `/Resources` of a page, or of a faded group over it.
+fn resources<'a>(mut resources: pdf_writer::writers::Resources<'_>, font_names: &[(String, Ref)], content: &'a text::PageContent, colour: Option<&colour::PageResources>, colour_states: impl Iterator<Item = &'a (String, Ref)>) {
+    // Every page names every instance, `F0`, `F1`, … in the order of `resources.fonts`, as the oracle's `setupPages` does.
+    let mut fonts = resources.fonts();
+    for (name, id) in font_names {
+        fonts.pair(Name(name.as_bytes()), *id);
+    }
+    fonts.finish();
+    // The image items' XObjects and the vector items' in one dictionary, as the oracle's `applyToPage` merges them.
+    let xobjects: Vec<_> = content.xobjects.iter().chain(content.scope.xobjects.iter().filter(|(n, _)| !content.xobjects.iter().any(|(m, _)| m == n))).collect();
+    if !xobjects.is_empty() {
+        let mut dict = resources.x_objects();
+        for (name, id) in xobjects {
+            dict.pair(Name(name.as_bytes()), *id);
+        }
+        dict.finish();
+    }
+    if !content.scope.shadings.is_empty() {
+        let mut dict = resources.shadings();
+        for (name, id) in &content.scope.shadings {
+            dict.pair(Name(name.as_bytes()), *id);
+        }
+        dict.finish();
+    }
+    if !content.scope.patterns.is_empty() {
+        let mut dict = resources.patterns();
+        for (name, id) in &content.scope.patterns {
+            dict.pair(Name(name.as_bytes()), *id);
+        }
+        dict.finish();
+    }
+    // `/DefaultRGB` on every page, and every separation and overprint state the document allocated, as the oracle's `ensurePageResources`.
+    if let Some(names) = colour {
+        let mut spaces = resources.color_spaces();
+        spaces.insert(Name(b"DefaultRGB")).array().item(Name(b"ICCBased")).item(names.srgb);
+        for (name, id) in &names.spaces {
+            spaces.pair(Name(name.as_bytes()), *id);
+        }
+        spaces.finish();
+    }
+    // One `/ExtGState`: the colour story's overprint states given, and the vector items' `GT<n>` where the content uses them.
+    let mut colour_states = colour_states.peekable();
+    if colour_states.peek().is_some() || !content.scope.ext_g_states.is_empty() {
+        let mut states = resources.ext_g_states();
+        for (name, id) in colour_states.chain(&content.scope.ext_g_states) {
+            states.pair(Name(name.as_bytes()), *id);
+        }
+        states.finish();
+    }
 }
 
 /// A box of the list as pdf-writer's rectangle, whose reals are `f32`.

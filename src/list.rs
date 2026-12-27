@@ -145,6 +145,7 @@ literal!(KindRaster, "raster");
 literal!(KindMarks, "marks");
 literal!(KindLink, "link");
 literal!(KindTag, "tag");
+literal!(KindFade, "fade");
 literal!(TableRasters, "rasters");
 literal!(TableEmoji, "emoji");
 
@@ -691,6 +692,8 @@ pub enum Item {
     Link(LinkItem),
     TagStart(TagStartItem),
     TagEnd(TagEndItem),
+    FadeStart(FadeStartItem),
+    FadeEnd(FadeEndItem),
 }
 
 impl Item {
@@ -706,6 +709,7 @@ impl Item {
             Item::Marks(_) => "marks",
             Item::Link(_) => "link",
             Item::TagStart(_) | Item::TagEnd(_) => "tag",
+            Item::FadeStart(_) | Item::FadeEnd(_) => "fade",
         }
     }
 }
@@ -736,6 +740,8 @@ impl Read for Item {
             "link" => Item::Link(Read::read(v)?),
             "tag" if has(v, "start") => Item::TagStart(Read::read(v)?),
             "tag" => Item::TagEnd(Read::read(v)?),
+            "fade" if has(v, "start") => Item::FadeStart(Read::read(v)?),
+            "fade" => Item::FadeEnd(Read::read(v)?),
             other => return Err(format!("an item of kind {other:?}, which the schema does not name")),
         })
     }
@@ -1544,6 +1550,35 @@ pub struct TagEndItem {
     pub end: bool,
 }
 
+/// `start` opens a faded pair: everything up to its `end` is composited as one isolated group and painted at `opacity`. Pairs nest, and stand outside every tag pair.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct FadeStartItem {
+    pub kind: KindFade,
+    pub start: FadeStart,
+}
+
+/// `end` closes the faded pair last opened.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct FadeEndItem {
+    pub kind: KindFade,
+    /// Only ever `true`.
+    pub end: bool,
+}
+
+/// What a faded pair is painted at, and the element that asked.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct FadeStart {
+    /// From 0 up to but not including 1.
+    pub opacity: Num,
+    pub path: String,
+}
+
 /// What a marked-content sequence is: an element's content, or an artifact.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -1726,6 +1761,9 @@ read_struct!(ContentChild { page: "page", item: "item" });
 read_struct!(LinkChild { link: "link" });
 read_struct!(TagStartItem { kind: "kind", start: "start" });
 read_struct!(TagEndItem { kind: "kind", end: "end" });
+read_struct!(FadeStartItem { kind: "kind", start: "start" });
+read_struct!(FadeEndItem { kind: "kind", end: "end" });
+read_struct!(FadeStart { opacity: "opacity", path: "path" });
 read_struct!(ContentStart { element: "element" });
 read_struct!(ArtifactStart { artifact: "artifact", path: "path", kind: "kind" });
 read_struct!(Artifact { artifact_type: "type", subtype: "subtype" });

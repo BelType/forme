@@ -210,6 +210,29 @@ fn check_archival(list: &DisplayList, blobs: &Blobs) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Whether an item puts a CMYK or a spot ink on the page, which decides the space a faded group over it is composited in.
+pub(crate) fn item_cmyk(list: &DisplayList, blobs: &Blobs, item: &Item) -> Result<bool, Refusal> {
+    let story = list.writing.colour.as_ref();
+    let inked = |fill: &Fill| story.is_some() && fill.ink.is_some();
+    Ok(match item {
+        Item::Text(t) => inked(&t.fill) || story.is_some_and(|s| s.black_text == BlackTextPolicy::HundredK) && t.fill.rgb.iter().all(|c| c.0 == 0.0),
+        Item::Rect(r) => inked(&r.fill),
+        Item::Marks(_) => true,
+        Item::Image(i) => image_cmyk(list, blobs, i.source.0)?,
+        _ => node_of(item).is_some_and(|node| node_cmyk(list, node, &mut BTreeSet::new())),
+    })
+}
+
+/// [`vector_cmyk`] through the forms an item names; `seen` holds those already read, none of which had any.
+fn node_cmyk<'a>(list: &'a DisplayList, node: Node<'a>, seen: &mut BTreeSet<&'a str>) -> bool {
+    match node {
+        Node::Path(x) => path_cmyk(x),
+        Node::Group(g) => mask_cmyk(&g.soft_mask) || g.items.iter().any(|i| node_cmyk(list, i.into(), seen)),
+        Node::Form(f) => mask_cmyk(&f.soft_mask) || seen.insert(&f.form) && list.resources.forms.get(&f.form).is_some_and(|d| d.items.iter().any(|i| node_cmyk(list, i.into(), seen))),
+        Node::Raster(r) => mask_cmyk(&r.soft_mask),
+    }
+}
+
 /// Whether an image's samples or file are CMYK: `DeviceCMYK` samples, or a JPEG of four components.
 fn image_cmyk(list: &DisplayList, blobs: &Blobs, source: f64) -> Result<bool, Refusal> {
     let Some(image) = list.resources.images.get(&(source as u32)) else { return Ok(false) };
@@ -355,9 +378,25 @@ fn check_items(list: &DisplayList) -> Result<(), Refusal> {
     let mut seen = BTreeSet::new();
     for (p, page) in list.pages.iter().enumerate() {
         let mut open: Option<usize> = None;
+        let mut fades: Vec<usize> = Vec::new();
         for (at, item) in page.items.iter().enumerate() {
             let place = format!("item {at} of page {}", p + 1);
             match item {
+                Item::FadeStart(_) | Item::FadeEnd(_) if open.is_some() => {
+                    return Err(Refusal::at(format!("caster: the fade at {place} stands inside the marked content opened at item {}; a fade stands outside every tag pair", open.unwrap_or_default()), p, at));
+                }
+                Item::FadeStart(fade) => {
+                    let a = fade.start.opacity.0;
+                    if !(a >= 0.0 && a < 1.0) {
+                        return Err(Refusal::at(format!("caster: the fade at {place} has opacity {}; a fade's opacity is a number from 0 up to but not including 1", js_string(a)), p, at));
+                    }
+                    fades.push(at);
+                }
+                Item::FadeEnd(_) => {
+                    if fades.pop().is_none() {
+                        return Err(Refusal::at(format!("caster: the fade end at {place} closes nothing"), p, at));
+                    }
+                }
                 Item::Image(image) if !holds(&r.images, image.source) => {
                     return Err(Refusal::at(format!("caster: the image at {place} names source {}, which resources.images does not hold", js_string(image.source.0)), p, at));
                 }
@@ -393,6 +432,9 @@ fn check_items(list: &DisplayList) -> Result<(), Refusal> {
         }
         if let Some(opened) = open {
             return Err(Refusal::at(format!("caster: the marked content opened at item {opened} of page {} is never closed", p + 1), p, opened));
+        }
+        if let Some(&opened) = fades.last() {
+            return Err(Refusal::at(format!("caster: the fade opened at item {opened} of page {} is never closed", p + 1), p, opened));
         }
     }
     Ok(())
