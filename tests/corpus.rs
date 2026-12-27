@@ -791,7 +791,16 @@ fn a_run_at_alpha_0_is_invisible_text_and_one_below_1_is_painted_under_ca() {
 /// *The PDF 1.7 family joins the list* and *a PDF 1.7 file reads the tag table backwards* (Caster's DESIGN.md S111): a 1.7 list writes the `%PDF-1.7` header and no catalog `/Version`, no namespace and no `/Ref`, its role map as the root's `/RoleMap`, every destination on a page, the PDF/UA-1 identification with no Well-Tagged PDF declaration, and under a PDF/A-2 claim its identification and level, the extension schema of `pdfuaid`, the dates beside the information dictionary it keeps and both output intents; a claim on the other version, a namespace in a 1.7 list and a role map in a 2.0 one are refused in the oracle's sentences.
 #[test]
 fn a_pdf_1_7_list_writes_a_pdf_1_7_file_and_its_refusals_are_the_oracles() {
+    // What only PDF 2.0 has, off the list's elements.
+    let strip = |v: &mut Value| {
+        for element in v["structure"]["elements"].as_array_mut().unwrap() {
+            let element = element.as_object_mut().unwrap();
+            element.remove("namespace");
+            element.remove("refs");
+        }
+    };
     let older = |v: &mut Value| {
+        strip(v);
         v["info"]["pdf"] = serde_json::json!("1.7");
         v["info"]["conformance"] = serde_json::json!("pdfua1");
         v["info"]["archival"] = serde_json::json!("pdfa2a");
@@ -813,6 +822,7 @@ fn a_pdf_1_7_list_writes_a_pdf_1_7_file_and_its_refusals_are_the_oracles() {
     assert!(!pages.is_empty() && !dests.is_empty() && dests.iter().all(|d| pages.contains(d)), "every destination names a page: {dests:?} of {pages:?}");
 
     let (plain, blobs) = edited("roads", |v| {
+        strip(v);
         v["info"]["pdf"] = serde_json::json!("1.7");
         v["info"]["conformance"] = serde_json::json!("tagged");
     });
