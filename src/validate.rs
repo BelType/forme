@@ -1,12 +1,13 @@
 //! The refusals of a list the writer could not write, each a sentence, before a byte is written: Caster's `validateList` (`src/displayList/validate.ts`), ported check for check, in its order, with its sentences.
 //!
-//! What it holds: the version (read first, by [`crate::list::parse`]); every blob key a resource names; each image's samples in a shape the schema names, as many bytes as it says (version 6; `DeviceCMYK` at four components and with neither palette nor profile, version 7); the font instances (unique keys, sorted widths, a width for every glyph a text item shows and every space glyph it names); under a PDF/UA-2 claim, no word gap of a face with no space glyph; under the archival claim a colour story, no facsimile, and no CMYK colour without a CMYK output profile; every image and raster key a page item names; a fill's alpha, from 0 up to but not including 1 where there is one (version 8); the marked content of each page (no end without a start, none left open); the links (`order` running 0, 1, 2 … over the document, a destination or a URI on each); the structure tree (an element index anywhere in range, one parent each, no cycle, a content child that is a content start naming its element back, every content start some element's child, a link child owned by the link's element, the attribute keys the schema names, a namespace that is the PDF 1.7 one where one is named, every `refs` index in range and none empty). What it leaves to the writer is what only writing finds. A number in a sentence is written as JavaScript's `String` writes it, so a sentence is the oracle's to the character.
+//! What it holds: the version (read first, by [`crate::list::parse`]); every blob key a resource names; each image's samples in a shape the schema names, as many bytes as it says (version 6; `DeviceCMYK` at four components and with neither palette nor profile, version 7); the font instances (unique keys, sorted widths, a width for every glyph a text item shows and every space glyph it names, and a text item whose segment and glyph arrays agree, in a face with units per em); under a PDF/UA-2 claim, no word gap of a face with no space glyph; under the archival claim a colour story, no facsimile, and no CMYK colour without a CMYK output profile; every image and raster key a page item names, down through its groups, masks and forms; every form it draws held and none inside itself; a file behind every facsimile; a fill's alpha, from 0 up to but not including 1 where there is one (version 8); the marked content of each page (no end without a start, none left open); the links (`order` running 0, 1, 2 … over the document, a destination or a URI on each); the structure tree (an element index anywhere in range, one parent each, no cycle, a content child that is a content start naming its element back, every content start some element's child, a link child owned by the link's element, the attribute keys the schema names, a namespace that is the PDF 1.7 one where one is named, every `refs` index in range and none empty). What it leaves to the writer is what only writing finds. A number in a sentence is written as JavaScript's `String` writes it, so a sentence is the oracle's to the character.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Refusal;
 use crate::content::js_string;
-use crate::list::{Archival, BlackTextPolicy, Blobs, Conformance, DisplayList, Fill, Item, LinkItem, Num, Paint, RectItem, ShadingSpace, StructChild, StructElement, TagStart, TextItem, VectorItem, json_string};
+use crate::list::{Archival, BlackTextPolicy, Blobs, Conformance, DisplayList, Fill, ImageKind, Item, LinkItem, Num, Paint, RectItem, ShadingSpace, StructChild, StructElement, TagStart, TextItem, VectorItem, json_string};
+use crate::vectors::{Node, node_of};
 
 /// The keys an attribute object of `/A` may carry, which the writer writes in this order.
 pub const ATTRIBUTE_KEYS: [&str; 9] = ["O", "ListNumbering", "BBox", "Scope", "Headers", "RowSpan", "ColSpan", "TextPosition", "NoteType"];
@@ -145,6 +146,7 @@ fn check_fonts(list: &DisplayList) -> Result<(), Refusal> {
             let Some(have) = widths.get(text.font.as_str()) else {
                 return Err(Refusal::at(format!("caster: a text item names the font {}, and the display list holds no instance under that key", text.font), p, at));
             };
+            check_arrays(list, text, p, at)?;
             for &gid in text.glyphs.ids.iter().chain([&text.space]) {
                 if gid.0 != 0.0 && !have.contains(&key(gid)) {
                     return Err(Refusal::at(format!("caster: the display list holds no width for glyph {} of {}; the builder writes one for every glyph a text item shows and every space glyph it names", js_string(gid.0), text.font), p, at));
@@ -273,6 +275,75 @@ fn check_gaps(list: &DisplayList) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// The arrays the writer indexes by one another: the segments', the glyphs', the order of the segments' first glyphs, and the units per em the advances are in.
+fn check_arrays(list: &DisplayList, text: &TextItem, p: usize, at: usize) -> Result<(), Refusal> {
+    let refuse = |what: String| Err(Refusal::at(format!("caster: the text at item {at} of page {} {what}", p + 1), p, at));
+    let (s, g) = (&text.segments, &text.glyphs);
+    let count = s.first_glyph.len();
+    if count == 0 || s.start.len() != count || s.x.len() != count || s.space_before.len() != count {
+        return refuse(format!("has segments of unequal or no length ({count} first glyphs, {} starts, {} positions, {} spaces)", s.start.len(), s.x.len(), s.space_before.len()));
+    }
+    let glyphs = g.ids.len();
+    if g.advances.len() != glyphs || g.clusters.len() != glyphs {
+        return refuse(format!("has {glyphs} glyph ids, {} advances and {} clusters", g.advances.len(), g.clusters.len()));
+    }
+    let mut before = 0.0;
+    for (n, first) in s.first_glyph.iter().enumerate() {
+        if (n == 0 && first.0 != 0.0) || first.0 < before || first.0 > glyphs as f64 {
+            return refuse(format!("starts segment {n} at glyph {}; the first starts at 0, none starts before the one before it, and none past its {glyphs} glyphs", js_string(first.0)));
+        }
+        before = first.0;
+    }
+    if list.resources.fonts.iter().any(|f| f.key == text.font && f.upem.is_none_or(|u| u.0 == 0.0)) {
+        return refuse(format!("is in the font {}, whose instance holds no units per em", text.font));
+    }
+    Ok(())
+}
+
+/// A drawing and everything under it, its mask and the forms it names among it: every form held and none drawn inside itself, every nested raster held. `chain` is the forms the walk is inside, `seen` those already walked whole.
+fn check_drawing<'a>(list: &'a DisplayList, node: Node<'a>, chain: &mut Vec<&'a str>, seen: &mut BTreeSet<&'a str>, p: usize, at: usize) -> Result<(), Refusal> {
+    let place = || format!("item {at} of page {}", p + 1);
+    let mask = match node {
+        Node::Path(x) => &x.soft_mask,
+        Node::Group(x) => &x.soft_mask,
+        Node::Form(x) => &x.soft_mask,
+        Node::Raster(x) => &x.soft_mask,
+    };
+    for child in mask.iter().flat_map(|m| &m.items) {
+        check_drawing(list, child.into(), chain, seen, p, at)?;
+    }
+    match node {
+        Node::Path(_) => {}
+        Node::Group(g) => {
+            for child in &g.items {
+                check_drawing(list, child.into(), chain, seen, p, at)?;
+            }
+        }
+        Node::Form(f) => {
+            let key = f.form.as_str();
+            if chain.contains(&key) {
+                return Err(Refusal::at(format!("caster: the form {key} is drawn inside itself"), p, at));
+            }
+            let Some(form) = list.resources.forms.get(key) else {
+                return Err(Refusal::at(format!("caster: the drawing at {} names the form {key}, which resources.forms does not hold", place()), p, at));
+            };
+            if seen.insert(key) {
+                chain.push(key);
+                for child in &form.items {
+                    check_drawing(list, child.into(), chain, seen, p, at)?;
+                }
+                chain.pop();
+            }
+        }
+        Node::Raster(raster) => {
+            if !holds(&list.resources.rasters, raster.source) {
+                return Err(Refusal::at(format!("caster: the raster at {} names rasters {}, which the resources do not hold", place(), js_string(raster.source.0)), p, at));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether a table holds the key a JavaScript object lookup by this number would find.
 fn holds<T>(table: &crate::list::Table<T>, source: Num) -> bool {
     source.index().and_then(|i| u32::try_from(i).ok()).is_some_and(|k| table.contains_key(&k))
@@ -281,6 +352,7 @@ fn holds<T>(table: &crate::list::Table<T>, source: Num) -> bool {
 /// Every resource key a page item names, and each page's marked content opened and closed in turn.
 fn check_items(list: &DisplayList) -> Result<(), Refusal> {
     let r = &list.resources;
+    let mut seen = BTreeSet::new();
     for (p, page) in list.pages.iter().enumerate() {
         let mut open: Option<usize> = None;
         for (at, item) in page.items.iter().enumerate() {
@@ -291,9 +363,6 @@ fn check_items(list: &DisplayList) -> Result<(), Refusal> {
                 }
                 Item::Raster(raster) if !holds(&r.emoji, raster.source) => {
                     return Err(Refusal::at(format!("caster: the raster at {place} names emoji {}, which the resources do not hold", js_string(raster.source.0)), p, at));
-                }
-                Item::RasterFallback(raster) if !holds(&r.rasters, raster.source) => {
-                    return Err(Refusal::at(format!("caster: the raster at {place} names rasters {}, which the resources do not hold", js_string(raster.source.0)), p, at));
                 }
                 Item::Text(TextItem { fill: Fill { alpha: Some(a), .. }, .. }) | Item::Rect(RectItem { fill: Fill { alpha: Some(a), .. }, .. }) if !(a.0 >= 0.0 && a.0 < 1.0) => {
                     return Err(Refusal::at(format!("caster: the fill at {place} has alpha {}; an alpha is a number from 0 up to but not including 1, and absent where the paint is opaque", js_string(a.0)), p, at));
@@ -310,7 +379,16 @@ fn check_items(list: &DisplayList) -> Result<(), Refusal> {
                     }
                     open = Some(at);
                 }
+                Item::Image(image) => {
+                    let key = image.source.0 as u32;
+                    if let Some(source) = r.images.get(&key).filter(|s| s.kind == ImageKind::Facsimile && s.blob.is_none()) {
+                        return Err(Refusal::at(format!("caster: the facsimile {key} ({}) names no file", source.dom_path), p, at));
+                    }
+                }
                 _ => {}
+            }
+            if let Some(node) = node_of(item) {
+                check_drawing(list, node, &mut Vec::new(), &mut seen, p, at)?;
             }
         }
         if let Some(opened) = open {

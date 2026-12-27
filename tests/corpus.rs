@@ -829,3 +829,70 @@ fn a_pdf_1_7_list_writes_a_pdf_1_7_file_and_its_refusals_are_the_oracles() {
     assert!(refused("pages", &|v| { v["info"]["pdf"] = serde_json::json!("1.7"); v["info"]["conformance"] = serde_json::json!("tagged"); }).ends_with("names a namespace in a PDF 1.7 list, and a PDF 1.7 file has neither namespaces nor the /Ref key"));
     assert_eq!(refused("photo", &|v| { v["info"]["pdf"] = serde_json::json!("1.7"); v["info"]["conformance"] = serde_json::json!("tagged"); v["info"]["archival"] = serde_json::json!("pdfa2b"); }), "caster: the display list claims PDF/A-2 and carries no colour story, so no output intent would say what its colours mean (ISO 19005-2, 6.2.4.3)");
 }
+
+/// What a vector item carries whatever its kind.
+fn origin() -> Value {
+    serde_json::json!({ "domPath": "svg[0]", "label": "svg" })
+}
+
+fn group(items: Value) -> Value {
+    serde_json::json!({ "kind": "group", "items": items, "bbox": [0, 0, 10, 10], "origin": origin() })
+}
+
+fn form(key: &str) -> Value {
+    serde_json::json!({ "kind": "form", "form": key, "matrix": [1, 0, 0, 1, 0, 0], "origin": origin() })
+}
+
+/// Append a vector item to the first page, after every item, so no item moves.
+fn drawn(v: &mut Value, item: Value) {
+    v["pages"][0]["items"].as_array_mut().unwrap().push(item);
+}
+
+/// The lists no writer could write (spec 004), each with the sentence `validateList` gives it.
+#[test]
+fn a_list_that_cannot_be_written_is_refused_by_name() {
+    let (cast, _) = list_of("cast");
+    let at = cast.pages[0].items.iter().position(|i| matches!(i, Item::Text(_))).unwrap();
+    let Item::Text(text) = &cast.pages[0].items[at] else { unreachable!() };
+    let (segments, glyphs, font) = (text.segments.x.len(), text.glyphs.ids.len(), text.font.clone());
+    let end = cast.pages[0].items.len();
+    let place = format!("item {at} of page 1");
+    let refused = |name: &str, edit: &dyn Fn(&mut Value), message: String, item: Option<usize>| {
+        let (list, blobs) = edited(name, edit);
+        assert_eq!(validate(&list, &blobs), Err(Refusal { message: format!("caster: {message}"), list_item: item.map(|i| [0.0, i as f64]) }));
+    };
+    refused("cast", &|v| { v["pages"][0]["items"][at]["segments"]["x"].as_array_mut().unwrap().pop(); }, format!("the text at {place} has segments of unequal or no length ({segments} first glyphs, {segments} starts, {} positions, {segments} spaces)", segments - 1), Some(at));
+    refused("cast", &|v| v["pages"][0]["items"][at]["segments"] = serde_json::json!({ "firstGlyph": [], "start": [], "x": [], "spaceBefore": [] }), format!("the text at {place} has segments of unequal or no length (0 first glyphs, 0 starts, 0 positions, 0 spaces)"), Some(at));
+    refused("cast", &|v| { v["pages"][0]["items"][at]["glyphs"]["advances"].as_array_mut().unwrap().pop(); }, format!("the text at {place} has {glyphs} glyph ids, {} advances and {glyphs} clusters", glyphs - 1), Some(at));
+    refused("cast", &|v| v["pages"][0]["items"][at]["segments"]["firstGlyph"][0] = serde_json::json!(1), format!("the text at {place} starts segment 0 at glyph 1; the first starts at 0, none starts before the one before it, and none past its {glyphs} glyphs"), Some(at));
+    refused("cast", &|v| v["pages"][0]["items"][at]["segments"] = serde_json::json!({ "firstGlyph": [0, glyphs + 1], "start": [0, 0], "x": [0, 0], "spaceBefore": [false, false] }), format!("the text at {place} starts segment 1 at glyph {}; the first starts at 0, none starts before the one before it, and none past its {glyphs} glyphs", glyphs + 1), Some(at));
+    for upem in [None, Some(0)] {
+        refused("cast", &|v| {
+            for f in v["resources"]["fonts"].as_array_mut().unwrap() {
+                match upem {
+                    None => { f.as_object_mut().unwrap().remove("upem"); }
+                    Some(n) => f["upem"] = serde_json::json!(n),
+                }
+            }
+        }, format!("the text at {place} is in the font {font}, whose instance holds no units per em"), Some(at));
+    }
+    let here = format!("item {end} of page 1");
+    refused("cast", &|v| drawn(v, form("gone")), format!("the drawing at {here} names the form gone, which resources.forms does not hold"), Some(end));
+    refused("cast", &|v| {
+        let mut masked = group(serde_json::json!([]));
+        masked["softMask"] = serde_json::json!({ "type": "alpha", "items": [group(serde_json::json!([form("gone")]))], "bbox": [0, 0, 1, 1] });
+        drawn(v, group(serde_json::json!([masked])));
+    }, format!("the drawing at {here} names the form gone, which resources.forms does not hold"), Some(end));
+    refused("cast", &|v| {
+        v["resources"]["forms"]["a"] = serde_json::json!({ "bbox": [0, 0, 1, 1], "items": [form("b")] });
+        v["resources"]["forms"]["b"] = serde_json::json!({ "bbox": [0, 0, 1, 1], "items": [group(serde_json::json!([form("a")]))] });
+        drawn(v, form("a"));
+    }, "the form a is drawn inside itself".into(), Some(end));
+    refused("cast", &|v| {
+        v["resources"]["forms"]["a"] = serde_json::json!({ "bbox": [0, 0, 1, 1], "items": [{ "kind": "raster", "table": "rasters", "source": 9, "origin": origin() }] });
+        drawn(v, group(serde_json::json!([form("a")])));
+    }, format!("the raster at {here} names rasters 9, which the resources do not hold"), Some(end));
+    let (facsimile, _) = list_of("facsimile");
+    let image = facsimile.pages[0].items.iter().position(|i| matches!(i, Item::Image(_))).unwrap();
+    refused("facsimile", &|v| { v["resources"]["images"]["0"].as_object_mut().unwrap().remove("blob"); }, "the facsimile 0 (object[0]) names no file".into(), Some(image));
+}
