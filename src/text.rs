@@ -5,7 +5,7 @@
 //! - **A vector item** is [`crate::vectors`]'s, painted as an artifact when it sits in an artifact's marked content, its names recorded into the page's scope.
 //! - **A run's alpha** (*transparent text is invisible text*, Caster's DESIGN.md S110): at 0 the run is written in text render mode 3, `3 Tr` before its `Tf` and `0 Tr` after its last `TJ`, its glyphs, ToUnicode, marked content and structure a visible run's; between 0 and 1 it is set under the shared `/ExtGState` for that `/ca` and put back under the one for `/ca 1`, after the overprint state is set and before it is put back. A rectangle's alpha is set after its overprint state, inside the `q … Q` that puts it back.
 //! - **A run is `Tf`, `rg`, `Tc`, `Tm` and one `TJ`**: each segment's glyphs as one hex string of CIDs, a space glyph where DOM whitespace separated two segments, and between them the number that moves the pen to where the browser put the next. The pen is tracked in the renderer's terms, the `/W` entry plus `Tc` per glyph, and every glyph whose shaped advance differs from its `/W` entry by more than [`KERN_EPSILON`] thousandths carries the difference as its own adjustment.
-//! - **An image** is `imageOperators`: `q`, its clip at the list's numbers with `W n`, the `cm` that puts the unit square on the painted rectangle, `/Im<n> Do`, `Q`; the page names each XObject it paints, and the use is recorded. A facsimile's form is drawn in its own units, so its `cm` is scaled down to the unit square first (`formSize`).
+//! - **An image** is `imageOperators`: `q`, its `clips` as a line's, its clip at the list's numbers with `W n`, the `cm` that puts the unit square on the painted rectangle, `/Im<n> Do`, `Q`; the page names each XObject it paints, and the use is recorded. A facsimile's form is drawn in its own units, so its `cm` is scaled down to the unit square first (`formSize`).
 //! - **`/ActualText`**: an occurrence of a glyph that stands for other text than the ToUnicode map gives it is wrapped in `/Span <</ActualText <FEFF…> >> BDC … EMC`, the array closed before it and opened after.
 //! - **The arithmetic is the oracle's**, operation for operation in its order, on doubles, rounded by [`round3`]; Rust neither reorders nor fuses floating-point operations, so the pen is the oracle's to the bit.
 
@@ -171,6 +171,9 @@ pub fn font_names(fonts: &[Embedded]) -> Vec<(String, Ref)> {
 /// `imageOperators`: `q`, the clip's path in page points as the list holds it with `W n`, the `cm` that puts the unit square on the painted rectangle, `Do`, `Q`. A Form XObject of `form_size` points is drawn in its own units, so the matrix is `mul([1 / w, 0, 0, 1 / h, 0, 0], transform)`, operation for operation.
 fn image_operators(c: &mut Content, image: &ImageItem, name: &str, form_size: Option<(f64, f64)>) {
     c.op(&[], "q");
+    for clip in image.clips.iter().flatten() {
+        clip_operators(c, &clip.path, clip.rule);
+    }
     if let Some(clip) = &image.clip {
         let n = |p: &[Num; 2]| [Operand::Num(p[0].0), Operand::Num(p[1].0)];
         for segment in clip {

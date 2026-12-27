@@ -1224,6 +1224,9 @@ pub struct ImageItem {
     pub source: Num,
     /// The `cm` that puts the unit square on the painted rectangle, in page points.
     pub transform: Matrix,
+    /// The clips of the page or a box that cuts the picture, outermost first, applied before `clip`.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub clips: Option<Vec<ClipPath>>,
     /// The path the image is clipped to, in page points, non-zero.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub clip: Option<Path>,
@@ -1706,7 +1709,7 @@ read_enum!(Spread { Pad: "pad", Reflect: "reflect", Repeat: "repeat" });
 read_struct!(GradientStop { offset: "offset", rgb: "rgb", cmyk: "cmyk", alpha: "alpha" });
 read_struct!(Stroke { paint: "paint", width: "width", cap: "cap", join: "join", miter_limit: "miterLimit", dash: "dash", dash_phase: "dashPhase" });
 read_struct!(VectorOrigin { dom_path: "domPath", label: "label", page: "page", paint_index: "paintIndex", clip_reasons: "clipReasons", mask_reason: "maskReason", isolated_reason: "isolatedReason", reason: "reason", non_scaling: "nonScaling" });
-read_struct!(ImageItem { kind: "kind", owner: "owner", source: "source", transform: "transform", clip: "clip", interpolate: "interpolate" });
+read_struct!(ImageItem { kind: "kind", owner: "owner", source: "source", transform: "transform", clips: "clips", clip: "clip", interpolate: "interpolate" });
 read_struct!(RasterItem { kind: "kind", owner: "owner", table: "table", source: "source", actual_text: "actualText", transform: "transform", chain: "chain", emoji_origin: "emojiOrigin" });
 read_struct!(EmojiOrigin { face: "face", rect_left_pt: "rectLeftPt", rect_width_pt: "rectWidthPt", ascent_px: "ascentPx", descent_px: "descentPx", rect_pt: "rectPt" });
 read_struct!(MarksItem { kind: "kind", shapes: "shapes" });

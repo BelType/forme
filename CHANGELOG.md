@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **An image item takes `clips`**, the clips of the page or a box that cuts the picture, applied before its own `clip`.
 - **Two appended forms that use one name in `/DR` each keep their own**, in every category and not the fonts alone.
 - **An appended document keeps its elements' `/Ref` and its associated files**: the links from a contents entry to its heading, and the files attached to its formulas. A copied facsimile page still leaves both behind.
 - **A release proves the grafted file.** The qpdf and veraPDF checks are a test of their own, ignored in a plain run and failing by name where a tool is missing, where they passed in silence.
