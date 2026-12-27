@@ -203,7 +203,7 @@ pub const LIST_VERSION: f64 = 8.0;
 /// # Errors
 /// A list that is not JSON; then a list of another version, in the sentence `validateList` writes; then a list that is not this schema, naming where as a JSON pointer.
 pub fn parse(json: &str) -> Result<DisplayList, Refusal> {
-    let value = crate::read::parse(json).map_err(|e| Refusal::new(format!("forme: the display list is not JSON: {e}")))?;
+    let value = crate::read::parse(json).map_err(|e| Refusal::new(if e == crate::read::TOO_DEEP { format!("forme: {e}") } else { format!("forme: the display list is not JSON: {e}") }))?;
     let found = match &value {
         Value::Object(_) => value.member("version").filter(|v| **v != Value::Null),
         other => return Err(Refusal::new(format!("forme: the display list is not JSON: {}, expected an object", other.what()))),

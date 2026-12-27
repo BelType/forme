@@ -935,3 +935,21 @@ fn half_a_surrogate_pair_in_any_text_reads_as_the_replacement_character() {
     assert!(halved("cast", |v| v["pages"][0]["items"][0]["kind"] = serde_json::json!("tagLONE")).is_err());
     assert!(halved("cast", |v| v["structure"]["elements"][2]["attributes"] = serde_json::json!([{ "O": "Table", "Scope": "RowLONE" }])).is_err());
 }
+
+/// A drawing as deep as Chromium's HTML parser builds one (512 elements) is written; one past the reader's limit is refused as too deep. On a thread with the stack `forme write` gives itself.
+#[test]
+fn a_deep_drawing_is_read_and_a_deeper_one_is_refused_as_too_deep() {
+    let nested = |levels: usize| {
+        let open = r#"{"kind":"group","bbox":[0,0,10,10],"origin":{"domPath":"svg[0]","label":"svg"},"items":["#;
+        let item = format!("{}{}", open.repeat(levels), "]}".repeat(levels));
+        let mut value: Value = serde_json::from_str(&text_of("cast")).unwrap();
+        drawn(&mut value, Value::String("DEEP".into()));
+        value.to_string().replace("\"DEEP\"", &item)
+    };
+    std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+        let list = list::parse(&nested(500)).unwrap();
+        let blobs = read_blobs(&list, &lists().join("blobs")).unwrap();
+        write(&list, &blobs).unwrap();
+        assert_eq!(list::parse(&nested(1300)).unwrap_err().message, "forme: the display list nests deeper than 1200 levels; a drawing's groups stand too deep inside one another, and it must be flattened");
+    }).unwrap().join().unwrap();
+}

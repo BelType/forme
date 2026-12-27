@@ -7,7 +7,9 @@ const USAGE: &str = "usage: forme validate <list.json> [--blobs <dir>]\n       f
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    // The reader, the validator and the writer recurse with the drawing: 512 nested groups overflow a main thread's 8 MiB in a debug build.
+    let done = std::thread::Builder::new().stack_size(64 << 20).spawn(move || run(&args)).expect("a thread to write on").join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Usage(message)) => {
             eprintln!("forme: {message}\n{USAGE}");
