@@ -2,7 +2,7 @@
 //!
 //! - **Pages whole**: each page copied by forme's copy of `hayro-write` (`Graft`) under the host's page tree, its streams raw under their own filters, its `/Annots` kept, its `/StructParents` and every annotation's `/StructParent` moved past the keys the ParentTree already holds, an element's `/Ref` and every `/AF` kept.
 //! - **The tree**: the source's root element, a `Document`, or its `StructTreeRoot` where there is none, becomes the list's fragment element (`DocumentFragment`, `Part` in a 1.7 file): every reference to either is the fragment, so the source's elements hang from it as they hung from their root. The ParentTree's entries, flattened, the IDTree's, the RoleMap's, the ClassMap's and the namespaces join the host's.
-//! - **The form**: the `/Fields` and `/CO` join the host's `/AcroForm`, `/SigFlags` is or-ed, the form's `/DA` and `/Q` are written on its top-level fields, which no longer inherit them, a `/DR` font name another source already holds is renamed in this source's `/DA` strings, a widget with a `/TU` and no `/Contents` gets one (PDF/UA-2 8.9.4.2), and a field with no `/TU` gets one from its widget's `/Contents` (PDF/UA-1 7.18.1).
+//! - **The form**: the `/Fields` and `/CO` join the host's `/AcroForm`, `/SigFlags` is or-ed, the form's `/DA` and `/Q` are written on its top-level fields, which no longer inherit them, a `/DR` name another source already holds is renamed, a font's in this source's `/DA` strings too, a widget with a `/TU` and no `/Contents` gets one (PDF/UA-2 8.9.4.2), and a field with no `/TU` gets one from its widget's `/Contents` (PDF/UA-1 7.18.1).
 //! - **A signed source**: its signature fields arrive unsigned, their `/V` dropped and their widgets drawn empty, and the original is carried whole as the fragment's associated file, relationship `Source`, and in the catalog's `/EmbeddedFiles` (second round, 2026-12-17).
 //! - **Dropped**: the source's catalog, Info, Metadata, OpenAction, ViewerPreferences, OutputIntents and PageLabels, which nothing copied reaches.
 
@@ -78,10 +78,21 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, blobs: &Blobs, p
         let catalog: Dict<'_> = file.xref().get(file.xref().root_id()).ok_or_else(|| Refusal::new(format!("caster: the appended document {url} cannot be read as a PDF: it has no catalog")))?;
         let acro = catalog.get::<Dict<'_>>(b"AcroForm");
         let dr = acro.as_ref().and_then(|a| a.get::<Dict<'_>>(b"DR"));
-        let renames: Vec<(Vec<u8>, Vec<u8>)> = dr.as_ref().and_then(|d| d.get::<Dict<'_>>(b"Font")).map(|fonts| {
-            let held = form.dr.get(b"Font".as_slice());
-            fonts.keys().filter(|k| held.is_some_and(|h| h.iter().any(|(name, _)| name[..] == k[..]))).map(|k| (k.to_vec(), [&k[..], format!("_{n}").as_bytes()].concat())).collect()
-        }).unwrap_or_default();
+        // A `/DR` name an earlier source holds takes `_<n>`, in every category, until neither side holds it: (category, old, new).
+        let mut clashes: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+        for (category, sub) in dr.iter().flat_map(|d| d.entries()) {
+            let (Some(sub), Some(held)) = (resolve(&file, &sub), form.dr.get(&category[..])) else { continue };
+            let held = |name: &[u8]| held.iter().any(|(h, _)| h == name);
+            for name in sub.keys().filter(|k| held(&k[..])) {
+                let mut new = name.to_vec();
+                while held(&new) || sub.contains_key(&new[..]) {
+                    new.extend_from_slice(format!("_{n}").as_bytes());
+                }
+                clashes.push((category.to_vec(), name.to_vec(), new));
+            }
+        }
+        // A `/DA` string names fonts alone.
+        let renames = clashes.iter().filter(|(category, ..)| category == b"Font").map(|(_, old, new)| (old.clone(), new.clone())).collect();
         let hooks = GraftHooks {
             struct_parent_offset: offset,
             da: acro.as_ref().and_then(|a| a.get::<PdfString<'_>>(b"DA")).map(|s| s.as_bytes().to_vec()),
@@ -200,7 +211,7 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, blobs: &Blobs, p
                     let Some(sub) = resolve(&file, &sub) else { continue };
                     let into = form.dr.entry(category.to_vec()).or_default();
                     for (name, value) in sub.entries() {
-                        let name = hooks.renames.iter().find(|(old, _)| old[..] == name[..]).map_or_else(|| name.to_vec(), |(_, new)| new.clone());
+                        let name = clashes.iter().find(|(c, old, _)| c[..] == category[..] && old[..] == name[..]).map_or_else(|| name.to_vec(), |(.., new)| new.clone());
                         into.push((name, graft.indirect(&value)));
                     }
                 }

@@ -199,3 +199,27 @@ fn a_graft_keeps_an_elements_ref_and_its_associated_file() {
     let file = heading.get::<Array>(b"AF").expect("the H1's /AF").iter::<Dict>().next().unwrap();
     assert_eq!(file.get::<PdfString>(b"Desc").unwrap().as_bytes(), b"The heading as MathML");
 }
+
+/// A one-page PDF whose form's `/DR /Encoding` holds `names`.
+fn with_encodings(names: &[&str]) -> Vec<u8> {
+    let dr: String = names.iter().map(|n| format!("/{n} << /Type /Encoding >> ")).collect();
+    let objects = [format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] /DR << /Encoding << {dr}>> >> >> >>"), "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(), "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>".into()];
+    let mut pdf = "%PDF-1.7\n".to_string();
+    let mut xref = "xref\n0 4\n0000000000 65535 f \n".to_string();
+    for (n, object) in objects.iter().enumerate() {
+        xref += &format!("{:010} 00000 n \n", pdf.len());
+        pdf += &format!("{} 0 obj\n{object}\nendobj\n", n + 1);
+    }
+    let at = pdf.len();
+    (pdf + &xref + &format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n")).into_bytes()
+}
+
+#[test]
+fn two_sources_that_use_one_name_in_dr_each_keep_their_own() {
+    let (v, blobs) = with_sources(&[with_encodings(&["PDFDocEncoding", "PDFDocEncoding_1"]), with_encodings(&["PDFDocEncoding"])]);
+    let written = forme::write(&list::parse(&v.to_string()).unwrap(), &blobs).unwrap().bytes;
+    let text = String::from_utf8_lossy(&written);
+    for key in ["/PDFDocEncoding ", "/PDFDocEncoding_1 ", "/PDFDocEncoding_1_1 "] {
+        assert_eq!(text.matches(key).count(), 1, "{key}once");
+    }
+}
