@@ -46,7 +46,7 @@ fn reordered(value: &Value, descending: bool) -> String {
 #[test]
 fn every_committed_list_reads_and_writes_back_to_the_same_json_value() {
     let corpus = corpus();
-    assert_eq!(corpus.len(), 20, "the twenty lists");
+    assert_eq!(corpus.len(), 21, "the twenty-one lists");
     for (name, _) in &corpus {
         let text = text_of(name);
         let original: Value = serde_json::from_str(&text).unwrap();
@@ -286,6 +286,11 @@ fn every_page_points_into_the_tree_and_two_elements_with_one_id_are_refused() {
 #[test]
 fn every_painted_image_is_the_lists_bytes_in_the_file() {
     use hayro_syntax::object::{Dict, Stream};
+    // A picture in a faded pair is named by the pair's group, which the page names.
+    fn named<'a>(owner: &Dict<'a>, name: &str) -> Option<Stream<'a>> {
+        let xobjects = owner.get::<Dict>(b"Resources")?.get::<Dict>(b"XObject")?;
+        xobjects.get::<Stream>(name.as_bytes()).or_else(|| xobjects.keys().find_map(|k| named(xobjects.get::<Stream>(&k[..])?.dict(), name)))
+    }
     let mut seen = 0;
     for (name, _) in corpus() {
         let (list, blobs) = list_of(&name);
@@ -294,7 +299,7 @@ fn every_painted_image_is_the_lists_bytes_in_the_file() {
         let pages = pdf.pages();
         // A facsimile's Form XObject is the facsimile test's.
         for used in written.records.images.iter().filter(|u| u.info.path != "form") {
-            let xobject: Stream = pages[used.page].raw().get::<Dict>(b"Resources").and_then(|r| r.get::<Dict>(b"XObject")).and_then(|x| x.get::<Stream>(used.name.as_bytes())).unwrap_or_else(|| panic!("{name}: {} on page {}", used.name, used.page));
+            let xobject: Stream = named(pages[used.page].raw(), &used.name).unwrap_or_else(|| panic!("{name}: {} on page {}", used.name, used.page));
             let source = &list.resources.images[&used.source];
             let what = format!("{name}: image {} ({})", used.source, used.info.path);
             match (used.info.path, used.info.filter) {
@@ -320,7 +325,7 @@ fn every_painted_image_is_the_lists_bytes_in_the_file() {
             seen += 1;
         }
     }
-    assert_eq!(seen, 24, "the images the corpus paints, but the facsimiles");
+    assert_eq!(seen, 25, "the images the corpus paints, but the facsimiles");
 }
 
 /// The colour story on roads, read back by hayro-syntax: the output intent on the catalog with its CMYK profile, `/DefaultRGB` and the `/All` separation on every page, the black-text runs counted; and the oracle's refusals of a profile that is not CMYK, of print marks with no colour story, and of one colourant with two alternates. The record and the content against the oracle's are Caster's `npm run identity -- compare`.

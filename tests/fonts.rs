@@ -175,7 +175,8 @@ fn every_instance_of_every_list_reads_back_as_the_list_says_and_as_the_oracle_wr
         let fonts = page_fonts(&pdf);
         let oracle_pdf = (!refused).then(|| Pdf::new(std::fs::read(lists().join(format!("{name}.pdf"))).unwrap()).unwrap());
         let oracle_fonts = oracle_pdf.as_ref().map(page_fonts);
-        let report: Option<Value> = (!refused).then(|| serde_json::from_str(&std::fs::read_to_string(lists().join(format!("{name}.report.json"))).unwrap()).unwrap());
+        // `fade` is a list made by hand, which no page printed.
+        let report: Option<Value> = (!refused && name != "fade").then(|| serde_json::from_str(&std::fs::read_to_string(lists().join(format!("{name}.report.json"))).unwrap()).unwrap());
         assert_eq!(written.records.faces.len(), list.resources.fonts.len(), "{name}: one record per instance");
         let records: Value = serde_json::from_str(&forme::json::records(&written.records)).unwrap_or_else(|e| panic!("{name}: the records are not JSON: {e}"));
         for (i, instance) in list.resources.fonts.iter().enumerate() {
@@ -311,7 +312,7 @@ fn every_instance_of_every_list_reads_back_as_the_list_says_and_as_the_oracle_wr
         }
     }
     println!("fonts reader: {tally:?}");
-    assert_eq!((tally.lists, tally.cff, tally.cff2), (20, 1, 1), "twenty lists, one CFF instance, one CFF2 instance");
+    assert_eq!((tally.lists, tally.cff, tally.cff2), (21, 1, 1), "twenty-one lists, one CFF instance, one CFF2 instance");
     assert_eq!(tally.patches, 0, "subsetter agrees with HarfBuzz on every glyph the corpus shows");
 }
 
