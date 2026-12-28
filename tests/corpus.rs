@@ -46,7 +46,7 @@ fn reordered(value: &Value, descending: bool) -> String {
 #[test]
 fn every_committed_list_reads_and_writes_back_to_the_same_json_value() {
     let corpus = corpus();
-    assert_eq!(corpus.len(), 20, "the twenty lists");
+    assert_eq!(corpus.len(), 21, "the twenty-one lists");
     for (name, _) in &corpus {
         let text = text_of(name);
         let original: Value = serde_json::from_str(&text).unwrap();
@@ -286,6 +286,11 @@ fn every_page_points_into_the_tree_and_two_elements_with_one_id_are_refused() {
 #[test]
 fn every_painted_image_is_the_lists_bytes_in_the_file() {
     use hayro_syntax::object::{Dict, Stream};
+    // A picture in a faded pair is named by the pair's group, which the page names.
+    fn named<'a>(owner: &Dict<'a>, name: &str) -> Option<Stream<'a>> {
+        let xobjects = owner.get::<Dict>(b"Resources")?.get::<Dict>(b"XObject")?;
+        xobjects.get::<Stream>(name.as_bytes()).or_else(|| xobjects.keys().find_map(|k| named(xobjects.get::<Stream>(&k[..])?.dict(), name)))
+    }
     let mut seen = 0;
     for (name, _) in corpus() {
         let (list, blobs) = list_of(&name);
@@ -294,7 +299,7 @@ fn every_painted_image_is_the_lists_bytes_in_the_file() {
         let pages = pdf.pages();
         // A facsimile's Form XObject is the facsimile test's.
         for used in written.records.images.iter().filter(|u| u.info.path != "form") {
-            let xobject: Stream = pages[used.page].raw().get::<Dict>(b"Resources").and_then(|r| r.get::<Dict>(b"XObject")).and_then(|x| x.get::<Stream>(used.name.as_bytes())).unwrap_or_else(|| panic!("{name}: {} on page {}", used.name, used.page));
+            let xobject: Stream = named(pages[used.page].raw(), &used.name).unwrap_or_else(|| panic!("{name}: {} on page {}", used.name, used.page));
             let source = &list.resources.images[&used.source];
             let what = format!("{name}: image {} ({})", used.source, used.info.path);
             match (used.info.path, used.info.filter) {
@@ -320,7 +325,7 @@ fn every_painted_image_is_the_lists_bytes_in_the_file() {
             seen += 1;
         }
     }
-    assert_eq!(seen, 24, "the images the corpus paints, but the facsimiles");
+    assert_eq!(seen, 25, "the images the corpus paints, but the facsimiles");
 }
 
 /// The colour story on roads, read back by hayro-syntax: the output intent on the catalog with its CMYK profile, `/DefaultRGB` and the `/All` separation on every page, the black-text runs counted; and the oracle's refusals of a profile that is not CMYK, of print marks with no colour story, and of one colourant with two alternates. The record and the content against the oracle's are Caster's `npm run identity -- compare`.
@@ -791,7 +796,16 @@ fn a_run_at_alpha_0_is_invisible_text_and_one_below_1_is_painted_under_ca() {
 /// *The PDF 1.7 family joins the list* and *a PDF 1.7 file reads the tag table backwards* (Caster's DESIGN.md S111): a 1.7 list writes the `%PDF-1.7` header and no catalog `/Version`, no namespace and no `/Ref`, its role map as the root's `/RoleMap`, every destination on a page, the PDF/UA-1 identification with no Well-Tagged PDF declaration, and under a PDF/A-2 claim its identification and level, the extension schema of `pdfuaid`, the dates beside the information dictionary it keeps and both output intents; a claim on the other version, a namespace in a 1.7 list and a role map in a 2.0 one are refused in the oracle's sentences.
 #[test]
 fn a_pdf_1_7_list_writes_a_pdf_1_7_file_and_its_refusals_are_the_oracles() {
+    // What only PDF 2.0 has, off the list's elements.
+    let strip = |v: &mut Value| {
+        for element in v["structure"]["elements"].as_array_mut().unwrap() {
+            let element = element.as_object_mut().unwrap();
+            element.remove("namespace");
+            element.remove("refs");
+        }
+    };
     let older = |v: &mut Value| {
+        strip(v);
         v["info"]["pdf"] = serde_json::json!("1.7");
         v["info"]["conformance"] = serde_json::json!("pdfua1");
         v["info"]["archival"] = serde_json::json!("pdfa2a");
@@ -813,6 +827,7 @@ fn a_pdf_1_7_list_writes_a_pdf_1_7_file_and_its_refusals_are_the_oracles() {
     assert!(!pages.is_empty() && !dests.is_empty() && dests.iter().all(|d| pages.contains(d)), "every destination names a page: {dests:?} of {pages:?}");
 
     let (plain, blobs) = edited("roads", |v| {
+        strip(v);
         v["info"]["pdf"] = serde_json::json!("1.7");
         v["info"]["conformance"] = serde_json::json!("tagged");
     });
@@ -828,4 +843,202 @@ fn a_pdf_1_7_list_writes_a_pdf_1_7_file_and_its_refusals_are_the_oracles() {
     assert_eq!(refused("roads", &|v| v["structure"]["roleMap"] = serde_json::json!([{ "type": "Em", "mapped": "Span" }])), "caster: the display list carries a role map and its file is PDF 2.0; only a PDF 1.7 file writes the custom types a role map names");
     assert!(refused("pages", &|v| { v["info"]["pdf"] = serde_json::json!("1.7"); v["info"]["conformance"] = serde_json::json!("tagged"); }).ends_with("names a namespace in a PDF 1.7 list, and a PDF 1.7 file has neither namespaces nor the /Ref key"));
     assert_eq!(refused("photo", &|v| { v["info"]["pdf"] = serde_json::json!("1.7"); v["info"]["conformance"] = serde_json::json!("tagged"); v["info"]["archival"] = serde_json::json!("pdfa2b"); }), "caster: the display list claims PDF/A-2 and carries no colour story, so no output intent would say what its colours mean (ISO 19005-2, 6.2.4.3)");
+}
+
+/// What a vector item carries whatever its kind.
+fn origin() -> Value {
+    serde_json::json!({ "domPath": "svg[0]", "label": "svg" })
+}
+
+fn group(items: Value) -> Value {
+    serde_json::json!({ "kind": "group", "items": items, "bbox": [0, 0, 10, 10], "origin": origin() })
+}
+
+fn form(key: &str) -> Value {
+    serde_json::json!({ "kind": "form", "form": key, "matrix": [1, 0, 0, 1, 0, 0], "origin": origin() })
+}
+
+/// Append a vector item to the first page, after every item, so no item moves.
+fn drawn(v: &mut Value, item: Value) {
+    v["pages"][0]["items"].as_array_mut().unwrap().push(item);
+}
+
+/// The lists no writer could write (spec 004), each with the sentence `validateList` gives it.
+#[test]
+fn a_list_that_cannot_be_written_is_refused_by_name() {
+    let (cast, _) = list_of("cast");
+    let at = cast.pages[0].items.iter().position(|i| matches!(i, Item::Text(_))).unwrap();
+    let Item::Text(text) = &cast.pages[0].items[at] else { unreachable!() };
+    let (segments, glyphs, font) = (text.segments.x.len(), text.glyphs.ids.len(), text.font.clone());
+    let end = cast.pages[0].items.len();
+    let place = format!("item {at} of page 1");
+    let refused = |name: &str, edit: &dyn Fn(&mut Value), message: String, item: Option<usize>| {
+        let (list, blobs) = edited(name, edit);
+        assert_eq!(validate(&list, &blobs), Err(Refusal { message: format!("caster: {message}"), list_item: item.map(|i| [0.0, i as f64]) }));
+    };
+    refused("cast", &|v| { v["pages"][0]["items"][at]["segments"]["x"].as_array_mut().unwrap().pop(); }, format!("the text at {place} has segments of unequal or no length ({segments} first glyphs, {segments} starts, {} positions, {segments} spaces)", segments - 1), Some(at));
+    refused("cast", &|v| v["pages"][0]["items"][at]["segments"] = serde_json::json!({ "firstGlyph": [], "start": [], "x": [], "spaceBefore": [] }), format!("the text at {place} has segments of unequal or no length (0 first glyphs, 0 starts, 0 positions, 0 spaces)"), Some(at));
+    refused("cast", &|v| { v["pages"][0]["items"][at]["glyphs"]["advances"].as_array_mut().unwrap().pop(); }, format!("the text at {place} has {glyphs} glyph ids, {} advances and {glyphs} clusters", glyphs - 1), Some(at));
+    refused("cast", &|v| v["pages"][0]["items"][at]["segments"]["firstGlyph"][0] = serde_json::json!(1), format!("the text at {place} starts segment 0 at glyph 1; the first starts at 0, none starts before the one before it, and none past its {glyphs} glyphs"), Some(at));
+    refused("cast", &|v| v["pages"][0]["items"][at]["segments"] = serde_json::json!({ "firstGlyph": [0, glyphs + 1], "start": [0, 0], "x": [0, 0], "spaceBefore": [false, false] }), format!("the text at {place} starts segment 1 at glyph {}; the first starts at 0, none starts before the one before it, and none past its {glyphs} glyphs", glyphs + 1), Some(at));
+    for upem in [None, Some(0)] {
+        refused("cast", &|v| {
+            for f in v["resources"]["fonts"].as_array_mut().unwrap() {
+                match upem {
+                    None => { f.as_object_mut().unwrap().remove("upem"); }
+                    Some(n) => f["upem"] = serde_json::json!(n),
+                }
+            }
+        }, format!("the text at {place} is in the font {font}, whose instance holds no units per em"), Some(at));
+    }
+    let here = format!("item {end} of page 1");
+    refused("cast", &|v| drawn(v, form("gone")), format!("the drawing at {here} names the form gone, which resources.forms does not hold"), Some(end));
+    refused("cast", &|v| {
+        let mut masked = group(serde_json::json!([]));
+        masked["softMask"] = serde_json::json!({ "type": "alpha", "items": [group(serde_json::json!([form("gone")]))], "bbox": [0, 0, 1, 1] });
+        drawn(v, group(serde_json::json!([masked])));
+    }, format!("the drawing at {here} names the form gone, which resources.forms does not hold"), Some(end));
+    refused("cast", &|v| {
+        v["resources"]["forms"]["a"] = serde_json::json!({ "bbox": [0, 0, 1, 1], "items": [form("b")] });
+        v["resources"]["forms"]["b"] = serde_json::json!({ "bbox": [0, 0, 1, 1], "items": [group(serde_json::json!([form("a")]))] });
+        drawn(v, form("a"));
+    }, "the form a is drawn inside itself".into(), Some(end));
+    refused("cast", &|v| {
+        v["resources"]["forms"]["a"] = serde_json::json!({ "bbox": [0, 0, 1, 1], "items": [{ "kind": "raster", "table": "rasters", "source": 9, "origin": origin() }] });
+        drawn(v, group(serde_json::json!([form("a")])));
+    }, format!("the raster at {here} names rasters 9, which the resources do not hold"), Some(end));
+    let (facsimile, _) = list_of("facsimile");
+    let image = facsimile.pages[0].items.iter().position(|i| matches!(i, Item::Image(_))).unwrap();
+    refused("facsimile", &|v| { v["resources"]["images"]["0"].as_object_mut().unwrap().remove("blob"); }, "the facsimile 0 (object[0]) names no file".into(), Some(image));
+}
+
+/// A list from a committed one with its JSON changed by `edit`, each `LONE` in it then half a surrogate pair.
+fn halved(name: &str, edit: impl Fn(&mut Value)) -> Result<DisplayList, Refusal> {
+    let mut value: Value = serde_json::from_str(&text_of(name)).unwrap();
+    edit(&mut value);
+    list::parse(&value.to_string().replace("LONE", "\\ud800"))
+}
+
+#[test]
+fn half_a_surrogate_pair_in_any_text_reads_as_the_replacement_character() {
+    let list = halved("facsimile", |v| v["resources"]["images"]["0"]["alt"] = serde_json::json!("aLONE")).unwrap();
+    assert_eq!(serde_json::to_value(&list).unwrap()["resources"]["images"]["0"]["alt"], "a\u{FFFD}");
+    let list = halved("roads", |v| {
+        for page in v["pages"].as_array_mut().unwrap() {
+            for item in page["items"].as_array_mut().unwrap() {
+                if item["target"].get("uri").is_some() {
+                    item["target"]["uri"] = serde_json::json!("https://LONE");
+                }
+            }
+        }
+    }).unwrap();
+    assert!(serde_json::to_string(&list).unwrap().contains("\"uri\":\"https://\u{FFFD}\""));
+    let list = halved("cast", |v| {
+        v["resources"]["forms"]["#mLONE"] = serde_json::json!({ "bbox": [0, 0, 1, 1], "items": [] });
+        drawn(v, form("#mLONE"));
+    }).unwrap();
+    assert!(list.resources.forms.contains_key("#m\u{FFFD}"));
+    assert_eq!(validate(&list, &read_blobs(&list, &lists().join("blobs")).unwrap()), Ok(()));
+    let list = halved("cast", |v| {
+        v["structure"]["elements"][1]["id"] = serde_json::json!("hLONE");
+        v["structure"]["elements"][2]["attributes"] = serde_json::json!([{ "O": "Table", "Headers": ["hLONE"] }]);
+    }).unwrap();
+    let headers = list.structure.elements[2].attributes.as_ref().unwrap()[0].get("Headers").unwrap();
+    assert_eq!(*headers, forme::read::Value::Array(vec![forme::read::Value::Str(list.structure.elements[1].id.clone().unwrap())]));
+    assert_eq!(list.structure.elements[1].id.as_deref(), Some("h\u{FFFD}"));
+    // The members that take a fixed word stay strict.
+    assert!(halved("cast", |v| v["pages"][0]["items"][0]["kind"] = serde_json::json!("tagLONE")).is_err());
+    assert!(halved("cast", |v| v["structure"]["elements"][2]["attributes"] = serde_json::json!([{ "O": "Table", "Scope": "RowLONE" }])).is_err());
+}
+
+/// A drawing as deep as Chromium's HTML parser builds one (512 elements) is written; one past the reader's limit is refused as too deep. On a thread with the stack `forme write` gives itself.
+#[test]
+fn a_deep_drawing_is_read_and_a_deeper_one_is_refused_as_too_deep() {
+    let nested = |levels: usize| {
+        let open = r#"{"kind":"group","bbox":[0,0,10,10],"origin":{"domPath":"svg[0]","label":"svg"},"items":["#;
+        let item = format!("{}{}", open.repeat(levels), "]}".repeat(levels));
+        let mut value: Value = serde_json::from_str(&text_of("cast")).unwrap();
+        drawn(&mut value, Value::String("DEEP".into()));
+        value.to_string().replace("\"DEEP\"", &item)
+    };
+    std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+        let list = list::parse(&nested(500)).unwrap();
+        let blobs = read_blobs(&list, &lists().join("blobs")).unwrap();
+        write(&list, &blobs).unwrap();
+        assert_eq!(list::parse(&nested(1300)).unwrap_err().message, "forme: the display list nests deeper than 1200 levels; a drawing's groups stand too deep inside one another, and it must be flattened");
+    }).unwrap().join().unwrap();
+}
+
+/// A one-page PDF whose content stream has the dictionary entries `entries` over the bytes `data`.
+fn one_page(entries: &str, data: &[u8], resources: &str) -> Vec<u8> {
+    let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << {resources} >> >>");
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = vec![];
+    let stream = [format!("<< /Length {} {entries} >>\nstream\n", data.len()).as_bytes(), data, b"\nendstream"].concat();
+    for (n, object) in [&b"<< /Type /Catalog /Pages 2 0 R >>"[..], b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>", page.as_bytes(), &stream].into_iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend([format!("{} 0 obj\n", n + 1).as_bytes(), object, b"\nendobj\n"].concat());
+    }
+    let xref = pdf.len();
+    pdf.extend(b"xref\n0 5\n0000000000 65535 f \n");
+    for at in offsets {
+        pdf.extend(format!("{at:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend(format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+/// The `facsimile` list with a source and a painted image for each of `files`, each a URL and its bytes.
+fn facsimiles(files: &[(&str, &[u8])]) -> (DisplayList, list::Blobs) {
+    let (mut list, mut blobs) = list_of("facsimile");
+    let image = list.pages[0].items.iter().find(|i| matches!(i, Item::Image(_))).unwrap().clone();
+    let source = list.resources.images[&0].clone();
+    for (n, (url, bytes)) in files.iter().enumerate() {
+        let (n, key) = (n as u32 + 1, forme_hex(bytes));
+        let mut source = source.clone();
+        source.blob = Some(key.clone());
+        source.facsimile = Some(list::FacsimileRef { url: url.to_string(), page: list::Num(1.0) });
+        list.resources.images.insert(n, source);
+        blobs.insert(key, bytes.to_vec());
+        let Item::Image(mut image) = image.clone() else { unreachable!() };
+        image.source = list::Num(f64::from(n));
+        list.pages[0].items.push(Item::Image(image));
+    }
+    (list, blobs)
+}
+
+#[test]
+fn one_file_under_two_urls_is_one_form_and_the_next_file_another() {
+    let red = one_page("", b"1 0 0 rg 0 0 100 100 re f", "");
+    let blue = one_page("", b"0 0 1 rg 0 0 100 100 re f", "");
+    let (list, blobs) = facsimiles(&[("https://a.test/red.pdf", &red), ("https://b.test/red.pdf", &red), ("https://c.test/blue.pdf", &blue)]);
+    let written = write(&list, &blobs).unwrap();
+    let name = |source: u32| written.records.images.iter().find(|u| u.source == source).unwrap().name.clone();
+    assert_eq!(name(1), name(2), "the same bytes, one form");
+    assert_ne!(name(1), name(3), "another file, another form");
+    let pdf = hayro_syntax::Pdf::new(written.bytes.clone()).unwrap();
+    for (source, colour) in [(1, "1 0 0 rg"), (2, "1 0 0 rg"), (3, "0 0 1 rg")] {
+        use hayro_syntax::object::{Dict, Stream};
+        let form: Stream = pdf.pages()[0].raw().get::<Dict>(b"Resources").and_then(|r| r.get::<Dict>(b"XObject")).and_then(|x| x.get::<Stream>(name(source).as_bytes())).unwrap();
+        assert!(String::from_utf8_lossy(&form.decoded().unwrap()).contains(colour), "source {source} draws its own page");
+    }
+}
+
+#[test]
+fn a_facsimile_page_whose_content_cannot_be_decoded_is_refused() {
+    for entries in ["/Filter /ASCII85Decode", "/Filter /Bogus", "/Filter [/FlateDecode /Bogus]"] {
+        let broken = one_page(entries, b"garbage", "");
+        let (list, blobs) = facsimiles(&[("https://a.test/broken.pdf", &broken)]);
+        assert_eq!(write(&list, &blobs).unwrap_err().message, "caster: the facsimile at object[0] names https://a.test/broken.pdf, whose page 1 carries content that cannot be decoded; save the file again", "{entries}");
+    }
+}
+
+/// A copied page is not a graft: it still leaves `/Ref` and `/AF` behind.
+#[test]
+fn a_facsimile_drops_ref_and_af() {
+    let source = one_page("", b"0 g", "/Properties << /P0 << /Kept true /Ref [1 0 R] /AF [1 0 R] >> >>");
+    let (list, blobs) = facsimiles(&[("https://a.test/tagged.pdf", &source)]);
+    let text = String::from_utf8_lossy(&write(&list, &blobs).unwrap().bytes).into_owned();
+    let properties = text.split("/P0 <<").nth(1).and_then(|rest| rest.split(">>").next()).expect("the copied properties");
+    assert!(properties.contains("/Kept") && !properties.contains("/Ref") && !properties.contains("/AF"), "{properties}");
 }

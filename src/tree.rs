@@ -1,13 +1,14 @@
 //! The structure tree and everything that points into it, ported from `buildStructure` and the page-label block of Caster's `src/emit/structureEmit.ts` and from `src/emit/outline.ts`.
 //!
 //! - **The tree is the list's**: elements allocated in the array's order before any dictionary is written, each from its fields (in a PDF 1.7 file with no namespace object, no `/NS` and the list's `/RoleMap`), `/K` from `children` in order, `/P` from the element that lists it, the PDF 2.0 namespace on every element but one whose `namespace` names the PDF 1.7 one, whose object is written only in a file that uses it, and `/Ref` only on an element that refers to some. An element whose content is all on one page carries `/Pg` and bare MCIDs; content on two pages is named per item by `/MCR`. Attribute objects are written `/O` first and then in the schema's key order, every string a name but each `Headers` entry, a byte string; one object is `/A` itself, more are an array.
-//! - **The ParentTree** is one flat number tree: one array per page indexed by MCID, keyed by the page's index (its `/StructParents`), then one entry per link, keyed by the page count plus the link's `order` (its `/StructParent`). The IDTree is one flat name tree, sorted by UTF-16 code unit, and two elements with one `/ID` are refused.
+//! - **The ParentTree** is one flat number tree: one array per page indexed by MCID, keyed by the page's index (its `/StructParents`), then one entry per link, keyed by the page count plus the link's `order` (its `/StructParent`), then one array per faded form that holds content (its `/StructParents`), whose content items are `/MCR` dictionaries naming it in `/Stm`. The IDTree is one flat name tree, sorted by UTF-16 code unit, and two elements with one `/ID` are refused.
 //! - **A link** is an annotation with `/Rect` the union of its `/QuadPoints`, `/F 4`, `/Border [0 0 0]`, `/Contents`, `/StructParent` and `/P`, and either a `/URI` action or a structure destination `[element /XYZ x y null]`, and an `/OBJR` in its element's `/K`.
 //! - **The outline** nests by level, every item open, each destination `[element /XYZ null top null]`, and in a PDF 1.7 file, which has no structure destinations, `[page /XYZ null top null]`, as a link's is (Caster's DESIGN.md S111); `/PageLabels` opens with an empty dictionary when the first run is not on the first page.
 
 use pdf_writer::{Finish, Name, Obj, Pdf, Ref, Str, TextStr};
 
 use crate::Refusal;
+use crate::text::Fade;
 use crate::appended::Grafted;
 use crate::list::{Attribute, DisplayList, Item, LinkItem, StructChild};
 use crate::read::Value;
@@ -32,7 +33,7 @@ pub struct Tree {
 ///
 /// # Errors
 /// Two elements with one `/ID`, in the oracle's sentence. The tree's shape and every index it holds are the validator's, checked before.
-pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], mcids: &[Vec<usize>], grafts: &[Grafted]) -> Result<Tree, Refusal> {
+pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], mcids: &[Vec<usize>], fades: &[Fade], grafts: &[Grafted]) -> Result<Tree, Refusal> {
     let elements = &list.structure.elements;
     let page_count = list.pages.len();
     let mcid_of = |page: usize, item: usize| mcids[page].iter().position(|&at| at == item).unwrap_or(0) as i32;
@@ -94,17 +95,28 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
 
     let mut by_page: Vec<Vec<Option<Ref>>> = vec![Vec::new(); page_count];
     let mut by_annot: Vec<Option<Ref>> = Vec::new();
+    let mut by_fade: Vec<Vec<Option<Ref>>> = vec![Vec::new(); fades.len()];
+    let fade_of = |page: usize, mcid: usize| fades.iter().position(|f| f.page == page && f.mcids.contains(&mcid));
     let mut ids: Vec<(Vec<u16>, Vec<u8>, Ref)> = Vec::new();
     for (index, element) in elements.iter().enumerate() {
         let id = refs[index];
         let contents: Vec<(usize, usize)> = element.children.iter().filter_map(|c| if let StructChild::Content(c) = c { Some((c.page.0 as usize, c.item.0 as usize)) } else { None }).collect();
         for &(page, item) in &contents {
             let mcid = mcid_of(page, item) as usize;
+            // The page's array and each form's own hold null where the MCID stands in another stream.
+            let fade = fade_of(page, mcid);
             let slots = &mut by_page[page];
             if slots.len() <= mcid {
                 slots.resize(mcid + 1, None);
             }
-            slots[mcid] = Some(id);
+            slots[mcid] = fade.is_none().then_some(id);
+            if let Some(f) = fade {
+                let slots = &mut by_fade[f];
+                if slots.len() <= mcid {
+                    slots.resize(mcid + 1, None);
+                }
+                slots[mcid] = Some(id);
+            }
         }
         let one_page = !contents.is_empty() && contents.iter().all(|c| c.0 == contents[0].0);
         let mut dict = pdf.indirect(id).dict();
@@ -169,10 +181,17 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
                 }
                 StructChild::Content(c) => {
                     let (page, mcid) = (c.page.0 as usize, mcid_of(c.page.0 as usize, c.item.0 as usize));
-                    if one_page {
+                    let stream = fade_of(page, mcid as usize).map(|f| fades[f].id);
+                    if one_page && stream.is_none() {
                         kids.item(mcid);
                     } else {
-                        kids.push().dict().pair(Name(b"Type"), Name(b"MCR")).pair(Name(b"Pg"), pages[page]).pair(Name(b"MCID"), mcid);
+                        let kid = kids.push();
+                        let mut mcr = kid.start::<pdf_writer::Dict>();
+                        mcr.pair(Name(b"Type"), Name(b"MCR")).pair(Name(b"Pg"), pages[page]);
+                        if let Some(stream) = stream {
+                            mcr.pair(Name(b"Stm"), stream);
+                        }
+                        mcr.pair(Name(b"MCID"), mcid);
                     }
                 }
             }
@@ -184,19 +203,27 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
     {
         let mut dict = pdf.indirect(parent_tree).dict();
         let mut nums = dict.insert(Name(b"Nums")).array();
-        for (page, slots) in by_page.iter().enumerate() {
-            nums.item(page as i32);
-            let mut array = nums.push().array();
+        let slots_of = |array: &mut pdf_writer::Array, slots: &[Option<Ref>]| {
             for slot in slots {
                 match slot {
                     Some(r) => array.item(*r),
                     None => array.item(pdf_writer::Null),
                 };
             }
+        };
+        for (page, slots) in by_page.iter().enumerate() {
+            nums.item(page as i32);
+            slots_of(&mut nums.push().array(), slots);
         }
         for (order, owner) in by_annot.iter().enumerate() {
             if let Some(owner) = owner {
                 nums.item((page_count + order) as i32).item(*owner);
+            }
+        }
+        for (fade, slots) in fades.iter().zip(&by_fade) {
+            if let Some(key) = fade.key {
+                nums.item(key);
+                slots_of(&mut nums.push().array(), slots);
             }
         }
         for (key, value) in grafts.iter().flat_map(|g| &g.parent_tree) {
@@ -254,7 +281,7 @@ pub fn write(pdf: &mut Pdf, next: &mut Ref, list: &DisplayList, pages: &[Ref], m
             }
         }
         dict.pair(Name(b"ParentTree"), parent_tree);
-        dict.pair(Name(b"ParentTreeNextKey"), grafts.last().map_or((page_count + by_annot.len()) as i32, |g| g.next_key));
+        dict.pair(Name(b"ParentTreeNextKey"), grafts.last().map_or_else(|| fades.iter().filter_map(|f| f.key).max().map_or((page_count + by_annot.len()) as i32, |key| key + 1), |g| g.next_key));
         if let Some(id_tree) = id_tree {
             dict.pair(Name(b"IDTree"), id_tree);
         }

@@ -1,8 +1,8 @@
-//! The display list, version 8: a Caster document as plain data, in the order the writer paints it, written by hand from Caster's `src/displayList.ts`, whose TSDoc each member's doc comment carries. This module is the schema's authority on the Rust side; Caster's `displayList.ts` and `displayList/contract.ts` are the authority it follows.
+//! The display list, version 8: a Caster document as plain data, in the order the writer paints it, written by hand from Caster's `src/displayList.ts`, whose TSDoc each member's doc comment carries. This module is the schema's authority on the Rust side; Caster's `displayList.ts` and `displayList/contract.ts` are the authority it follows. What moves the list's number is written in the header of Caster's `src/displayList.ts`.
 //!
 //! Every struct is read by hand ([`crate::read`]) and refuses a field it does not name, so a field added on the JavaScript side is a parse failure here and never a silent omission, and `version` is read before anything else and refused unless it is 8 ([`parse`]). The list arrives as the JSON `JSON.stringify` makes of it with `resources.blobs` removed, which is the fixture format's list file; the blobs arrive beside it, keyed by their names ([`Blobs`]). JSON hides seven sharp edges, and each binds here:
 //!
-//! - **Offsets are UTF-16 code units.** `text`, `segments.start` and `glyphs.clusters` count UTF-16 code units, so a text the writer writes is a [`Utf16`], the one string type that takes the lone surrogate `JSON.stringify` writes as `\udXXX` and a DOM text can hold ([`crate::read`]).
+//! - **Offsets are UTF-16 code units.** `text`, `segments.start` and `glyphs.clusters` count UTF-16 code units, so a text the writer writes is a [`Utf16`], the one string type that keeps the lone surrogate `JSON.stringify` writes as `\udXXX` and a DOM text can hold; a plain string reads it as U+FFFD ([`crate::read`]).
 //! - **Numbers are doubles, parsed exactly.** Rust's correctly rounded `f64::from_str` on each literal, as serde_json with `float_roundtrip` read it ([`crate::read`]), so every number is the double JavaScript parsed, and every number of the list is a [`Num`], which writes an integral value back as JSON writes it, `-0` as `0`.
 //! - **`round3` is JavaScript's rounding.** `Math.round(n * 1000) / 1000`, and every other `Math.round(n * k) / k` the writer uses, rounds a half toward positive infinity, where Rust's `f64::round` rounds it away from zero; forme's is [`crate::content::js_round`].
 //! - **A number token is written as pdf-lib writes it**, by [`crate::content::js_number`]: the shortest round-trip decimal with no exponent, and `-0` written `0`.
@@ -63,7 +63,7 @@ impl Read for Num {
 
 /// A text as JavaScript holds it, in UTF-16 code units, a lone surrogate included: the strings the writer writes as text (a run's `text`, an `/ActualText`, a title, a link's `/Contents`, an `/Alt`, an `/E`), whose offsets the list counts in code units.
 ///
-/// The one string type that takes a lone surrogate, which `JSON.stringify` writes as `\udXXX` and the reader keeps as the code unit it names ([`Value::Lone`]); every other string field refuses one.
+/// The one string type that keeps a lone surrogate, which `JSON.stringify` writes as `\udXXX` and the reader holds as the code unit it names ([`Value::Lone`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Utf16(pub Vec<u16>);
 
@@ -145,6 +145,7 @@ literal!(KindRaster, "raster");
 literal!(KindMarks, "marks");
 literal!(KindLink, "link");
 literal!(KindTag, "tag");
+literal!(KindFade, "fade");
 literal!(TableRasters, "rasters");
 literal!(TableEmoji, "emoji");
 
@@ -203,7 +204,7 @@ pub const LIST_VERSION: f64 = 8.0;
 /// # Errors
 /// A list that is not JSON; then a list of another version, in the sentence `validateList` writes; then a list that is not this schema, naming where as a JSON pointer.
 pub fn parse(json: &str) -> Result<DisplayList, Refusal> {
-    let value = crate::read::parse(json).map_err(|e| Refusal::new(format!("forme: the display list is not JSON: {e}")))?;
+    let value = crate::read::parse(json).map_err(|e| Refusal::new(if e == crate::read::TOO_DEEP { format!("forme: {e}") } else { format!("forme: the display list is not JSON: {e}") }))?;
     let found = match &value {
         Value::Object(_) => value.member("version").filter(|v| **v != Value::Null),
         other => return Err(Refusal::new(format!("forme: the display list is not JSON: {}, expected an object", other.what()))),
@@ -691,6 +692,8 @@ pub enum Item {
     Link(LinkItem),
     TagStart(TagStartItem),
     TagEnd(TagEndItem),
+    FadeStart(FadeStartItem),
+    FadeEnd(FadeEndItem),
 }
 
 impl Item {
@@ -706,6 +709,7 @@ impl Item {
             Item::Marks(_) => "marks",
             Item::Link(_) => "link",
             Item::TagStart(_) | Item::TagEnd(_) => "tag",
+            Item::FadeStart(_) | Item::FadeEnd(_) => "fade",
         }
     }
 }
@@ -736,6 +740,8 @@ impl Read for Item {
             "link" => Item::Link(Read::read(v)?),
             "tag" if has(v, "start") => Item::TagStart(Read::read(v)?),
             "tag" => Item::TagEnd(Read::read(v)?),
+            "fade" if has(v, "start") => Item::FadeStart(Read::read(v)?),
+            "fade" => Item::FadeEnd(Read::read(v)?),
             other => return Err(format!("an item of kind {other:?}, which the schema does not name")),
         })
     }
@@ -1224,6 +1230,9 @@ pub struct ImageItem {
     pub source: Num,
     /// The `cm` that puts the unit square on the painted rectangle, in page points.
     pub transform: Matrix,
+    /// The clips of the page or a box that cuts the picture, outermost first, applied before `clip`.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub clips: Option<Vec<ClipPath>>,
     /// The path the image is clipped to, in page points, non-zero.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub clip: Option<Path>,
@@ -1431,8 +1440,21 @@ impl Attribute {
 impl Read for Attribute {
     fn read(v: &Value) -> Result<Self, String> {
         match v {
-            Value::Object(_) if v.has_lone() => Err("a lone surrogate in a string that is not a text".into()),
-            Value::Object(members) => Ok(Attribute(members.clone())),
+            Value::Object(members) => {
+                let mut members = members.clone();
+                for (key, value) in &mut members {
+                    // A header is an element's `id`, read as that `id` is; every other string here is a fixed word.
+                    if let (true, Value::Array(headers)) = (key == "Headers", &mut *value) {
+                        for header in headers.iter_mut().filter(|h| matches!(h, Value::Lone(_))) {
+                            *header = Value::Str(String::read(header)?);
+                        }
+                    }
+                    if value.has_lone() {
+                        return Err("a lone surrogate in a string that is not a text".into());
+                    }
+                }
+                Ok(Attribute(members))
+            }
             other => Err(invalid(other, "an attribute object")),
         }
     }
@@ -1526,6 +1548,35 @@ pub struct TagEndItem {
     pub kind: KindTag,
     /// Only ever `true`.
     pub end: bool,
+}
+
+/// `start` opens a faded pair: everything up to its `end` is composited as one isolated group and painted at `opacity`. Pairs nest, and stand outside every tag pair.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct FadeStartItem {
+    pub kind: KindFade,
+    pub start: FadeStart,
+}
+
+/// `end` closes the faded pair last opened.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct FadeEndItem {
+    pub kind: KindFade,
+    /// Only ever `true`.
+    pub end: bool,
+}
+
+/// What a faded pair is painted at, and the element that asked.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct FadeStart {
+    /// From 0 up to but not including 1.
+    pub opacity: Num,
+    pub path: String,
 }
 
 /// What a marked-content sequence is: an element's content, or an artifact.
@@ -1693,7 +1744,7 @@ read_enum!(Spread { Pad: "pad", Reflect: "reflect", Repeat: "repeat" });
 read_struct!(GradientStop { offset: "offset", rgb: "rgb", cmyk: "cmyk", alpha: "alpha" });
 read_struct!(Stroke { paint: "paint", width: "width", cap: "cap", join: "join", miter_limit: "miterLimit", dash: "dash", dash_phase: "dashPhase" });
 read_struct!(VectorOrigin { dom_path: "domPath", label: "label", page: "page", paint_index: "paintIndex", clip_reasons: "clipReasons", mask_reason: "maskReason", isolated_reason: "isolatedReason", reason: "reason", non_scaling: "nonScaling" });
-read_struct!(ImageItem { kind: "kind", owner: "owner", source: "source", transform: "transform", clip: "clip", interpolate: "interpolate" });
+read_struct!(ImageItem { kind: "kind", owner: "owner", source: "source", transform: "transform", clips: "clips", clip: "clip", interpolate: "interpolate" });
 read_struct!(RasterItem { kind: "kind", owner: "owner", table: "table", source: "source", actual_text: "actualText", transform: "transform", chain: "chain", emoji_origin: "emojiOrigin" });
 read_struct!(EmojiOrigin { face: "face", rect_left_pt: "rectLeftPt", rect_width_pt: "rectWidthPt", ascent_px: "ascentPx", descent_px: "descentPx", rect_pt: "rectPt" });
 read_struct!(MarksItem { kind: "kind", shapes: "shapes" });
@@ -1710,6 +1761,9 @@ read_struct!(ContentChild { page: "page", item: "item" });
 read_struct!(LinkChild { link: "link" });
 read_struct!(TagStartItem { kind: "kind", start: "start" });
 read_struct!(TagEndItem { kind: "kind", end: "end" });
+read_struct!(FadeStartItem { kind: "kind", start: "start" });
+read_struct!(FadeEndItem { kind: "kind", end: "end" });
+read_struct!(FadeStart { opacity: "opacity", path: "path" });
 read_struct!(ContentStart { element: "element" });
 read_struct!(ArtifactStart { artifact: "artifact", path: "path", kind: "kind" });
 read_struct!(Artifact { artifact_type: "type", subtype: "subtype" });
@@ -1725,11 +1779,11 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_surrogate_is_read_into_a_text_and_refused_elsewhere() {
+    fn a_lone_surrogate_is_kept_in_a_text_and_replaced_in_a_string() {
         assert_eq!(read::<Utf16>(r#""a\ud800bé\n""#).unwrap().0, vec![0x61, 0xD800, 0x62, 0xE9, 0x0A]);
         assert_eq!(read::<Utf16>(r#""a😀""#).unwrap().0, vec![0x61, 0xD83D, 0xDE00]);
         assert_eq!(json_string(&[0x61, 0xD800, 0x62]), r#""a\ud800b""#);
-        assert_eq!(read::<String>(r#""a\ud800b""#).unwrap_err(), "a lone surrogate in a string that is not a text");
+        assert_eq!(read::<String>(r#""a\ud800b""#).unwrap(), "a\u{FFFD}b");
     }
 
     #[test]
