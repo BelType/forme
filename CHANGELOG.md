@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-29
 
 - **A faded pair is painted as one group.** The list's `fade` items take what stands between them into an isolated transparency group over the page, painted at the pair's opacity; the tree names the content inside by its stream. A pair that is not closed, closes nothing or stands inside a tag is refused by name, as is an opacity out of range.
 - **An image item takes `clips`**, the clips of the page or a box that cuts the picture, applied before its own `clip`.
